@@ -755,6 +755,28 @@ body {
     min-width: 50px;
 }
 
+/* 製品出荷予定の上部ボタン列: 折り返さず1行で表示（入りきらない幅では横スクロール） */
+.ship-toolbar {
+    display: flex;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: var(--spacing-md);
+    overflow-x: auto;
+}
+.ship-toolbar-left {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    margin-right: auto;
+}
+.ship-toolbar .btn,
+.ship-toolbar select {
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
 /* フィルタードロップダウン */
 .filter-dropdown {
     display: block;

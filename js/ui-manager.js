@@ -2096,19 +2096,18 @@ class UIManager {
     const uniqueShipmentDates = [...new Set(allShipments.map(s => s.shipmentDate))].sort();
 
     container.innerHTML = `
-      <div style="display: flex; justify-content: flex-end; gap: var(--spacing-sm); margin-bottom: var(--spacing-md);">
-        <div style="margin-right: auto; display: flex; gap: var(--spacing-sm); align-items: center;">${this._shipmentDateButtons()}</div>
+      <div class="ship-toolbar">
+        <div class="ship-toolbar-left">${this._shipmentDateButtons()}</div>
         <select id="filter-status" class="filter-dropdown" title="状態で絞り込み" style="width: auto;">
           ${['有効', '要確認', '完了', '取消', 'すべて'].map(v => `<option value="${v}" ${statusFilter === v ? 'selected' : ''}>${v === '有効' ? '有効（残あり）' : v}</option>`).join('')}
         </select>
         ${needsCheckCount > 0 && statusFilter !== '要確認' ? `<button class="btn btn-sm btn-danger" title="要確認の行だけを表示" onclick="uiManager.loadShipmentSchedule({ status: '要確認' })">⚠ 要確認 ${needsCheckCount}件</button>` : ''}
         <input type="file" id="edi-import-input" accept=".csv" multiple style="display: none;" />
         <input type="file" id="ledger-import-input" accept=".xlsm,.xlsx" style="display: none;" />
-        <button id="import-edi-btn" class="btn btn-accent" title="EDIのCSV（複数選択可）">📥 EDI取込</button>
-        <button id="import-ledger-btn" class="btn btn-secondary" title="Excel受注台帳で出荷予定を置き換え">📗 Excel受注台帳から取込</button>
-        <button class="btn btn-secondary" title="日付を選んで出荷予定を印刷" onclick="uiManager.showShipmentPrintDialog()">🖨 印刷</button>
-        <button class="btn btn-primary" onclick="uiManager.showAddShipmentModal()">➕ 出荷予定を追加</button>
-        <button id="clear-schedule-btn" class="btn btn-danger">🗑 すべて削除</button>
+        <button id="import-edi-btn" class="btn btn-sm btn-accent" title="EDIのCSV（複数選択可）">📥 EDI取込</button>
+        <button id="import-ledger-btn" class="btn btn-sm btn-secondary" title="Excel受注台帳で出荷予定を置き換え">📗 Excel受注台帳から取込</button>
+        <button class="btn btn-sm btn-secondary" title="日付を選んで出荷予定を印刷" onclick="uiManager.showShipmentPrintDialog()">🖨 印刷</button>
+        <button class="btn btn-sm btn-primary" onclick="uiManager.showAddShipmentModal()">➕ 出荷予定を追加</button>
       </div>
       ${this._shipmentFilterBar(filters, shipments.length)}
       <div class="table-container">
@@ -2192,12 +2191,6 @@ class UIManager {
       document.getElementById('ledger-import-input').click();
     });
     document.getElementById('ledger-import-input')?.addEventListener('change', (e) => this.handleLedgerImport(e));
-    document.getElementById('clear-schedule-btn')?.addEventListener('click', async () => {
-      if (!confirm('出荷予定をすべて削除しますか？\n（EDI反映履歴・出荷履歴は残ります）')) return;
-      await this.db.clearStore('shipmentSchedules');
-      this.showAlert('出荷予定をすべて削除しました', 'success');
-      await this.loadShipmentSchedule();
-    });
 
     document.getElementById('filter-orderNo')?.addEventListener('change', (e) => {
       this.loadShipmentSchedule({ ...filters, orderNo: e.target.value.trim() || undefined });
@@ -2444,11 +2437,10 @@ ${sections}
     const uniqueShipmentDates = [...new Set(allRecords.map(r => r.shipmentDate))].sort().reverse();
 
     container.innerHTML = `
-      <div style="display: flex; justify-content: flex-end; gap: var(--spacing-sm); margin-bottom: var(--spacing-md);">
+      <div class="ship-toolbar">
         <input type="file" id="history-csv-import-input" accept=".csv" style="display: none;" />
-        <div style="margin-right: auto; display: flex; gap: var(--spacing-sm); align-items: center;">${this._shipmentDateButtons()}</div>
-        <button id="import-history-btn" class="btn btn-secondary">📥 CSV履歴インポート</button>
-        <button id="clear-history-btn" class="btn btn-danger">🗑 履歴をすべて削除</button>
+        <div class="ship-toolbar-left">${this._shipmentDateButtons()}</div>
+        <button id="import-history-btn" class="btn btn-sm btn-secondary">📥 CSV履歴インポート</button>
       </div>
       ${this._shipmentFilterBar(filters, records.length)}
       <div class="table-container">
@@ -2514,12 +2506,6 @@ ${sections}
       await this.handleShipmentHistoryCSVImport(e);
     });
 
-    document.getElementById('clear-history-btn')?.addEventListener('click', async () => {
-      if (!confirm('出荷履歴をすべて削除しますか？')) return;
-      await this.db.clearStore('shipmentHistory');
-      this.showAlert('出荷履歴を削除しました', 'success');
-      await this.loadShipmentHistory();
-    });
 
     document.getElementById('filter-hist-orderNo')?.addEventListener('change', (e) => {
       this.loadShipmentHistory({ ...filters, orderNo: e.target.value.trim() || undefined });
