@@ -939,10 +939,6 @@ body {
 
 /* 製品出荷予定の備考（クリックしてその場で入力） */
 #shipment-screen .data-table td.ship-note-cell {
-    min-width: 160px;
-    max-width: 320px;
-    white-space: pre-wrap;
-    word-break: break-word;
     cursor: text;
     color: var(--text-primary);
     border-left: 1px dashed var(--border-color);
@@ -970,4 +966,30 @@ body {
     border: 2px solid var(--primary);
     border-radius: 2px;
     outline: none;
+}
+
+/* 製品出荷予定の一覧: 1件を必ず1行で表示（入りきらない文字は縮小。下限を超える分は「…」） */
+.ship-schedule-table {
+    table-layout: fixed;
+    width: 100%;
+}
+.ship-schedule-table tr.ship-date-row > td {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ship-schedule-table tr.ship-date-row > td.ship-note-editing {
+    white-space: normal;
+    overflow: visible;
+}
+.ship-schedule-table tr.ship-date-row > td .btn + .btn {
+    margin-left: 4px;
+}
+.ship-schedule-table tr.ship-date-row > td.ship-ops-cell {
+    overflow: visible;
+}
+/* 縮小に合わせて、行の中の小さなラベルも一緒に小さくなるようにする */
+.ship-schedule-table tr.ship-date-row .needs-check,
+.ship-schedule-table tr.ship-date-row .ship-date-badge {
+    font-size: 0.8em;
 }

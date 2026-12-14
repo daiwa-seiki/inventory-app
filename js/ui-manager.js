@@ -2033,6 +2033,7 @@ class UIManager {
     const open = this._shipPastOpen;
     const root = document.getElementById('shipment-subtab-content') || document;
     root.querySelectorAll('.ship-past-day').forEach(tb => { tb.style.display = open ? '' : 'none'; });
+    if (open) this.fitShipmentCells();
     const ind = root.querySelector('.ship-past-indicator');
     if (ind) ind.textContent = open ? '▼' : '▶';
     const hint = root.querySelector('.ship-past-hint');
@@ -2045,6 +2046,7 @@ class UIManager {
     const rows = headerRow.parentElement.querySelectorAll('.ship-date-row');
     const open = rows.length > 0 && rows[0].style.display === 'none';
     rows.forEach(r => { r.style.display = open ? '' : 'none'; });
+    if (open) this.fitShipmentCells(headerRow.parentElement);
     headerRow.querySelector('.ship-date-indicator').textContent = open ? '▼' : '▶';
     if (!this._shipExpanded) this._shipExpanded = {};
     if (!this._shipExpanded[kind]) this._shipExpanded[kind] = new Set();
@@ -2076,6 +2078,38 @@ class UIManager {
     return String(t ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
+  /** 備考の改行は、一覧では「 / 」でつないで1行で見せる */
+  _noteOneLine(t) {
+    return String(t ?? '').split(/\r?\n/).map(x => x.trim()).filter(Boolean).join(' / ');
+  }
+
+  /**
+   * 出荷予定の一覧: 1行に収まらない文字は、セルの幅に合わせて文字を小さくする
+   * （Excel の「縮小して全体を表示」と同じ考え方）
+   * @param {Element} [root] - この中の行だけ処理（省略時は一覧全体）
+   */
+  fitShipmentCells(root) {
+    const base = root || document.querySelector('#shipment-subtab-content .ship-schedule-table');
+    if (!base) return;
+    const MIN_PX = 9;   // これより小さくはしない（読めなくなるため。超える分は「…」）
+    base.querySelectorAll('tr.ship-date-row > td').forEach(td => {
+      if (td.classList.contains('ship-note-editing') || td.classList.contains('ship-ops-cell')) return;
+      td.style.fontSize = '';
+      if (td.offsetParent === null) return;          // 閉じている日付の行は開いたときに処理
+      if (td.scrollWidth <= td.clientWidth) return;
+      const basePx = parseFloat(getComputedStyle(td).fontSize);
+      const cs = getComputedStyle(td);
+      const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+      let px = Math.max(MIN_PX, Math.floor(basePx * (td.clientWidth - pad) / (td.scrollWidth - pad) * 0.97 * 10) / 10)   // 0.97: 小数点以下のはみ出し対策;
+      td.style.fontSize = px + 'px';
+      // 丸めの誤差で少しはみ出す場合は 0.5px ずつ小さくする
+      while (td.scrollWidth > td.clientWidth && px > MIN_PX) {
+        px = Math.max(MIN_PX, px - 0.5);
+        td.style.fontSize = px + 'px';
+      }
+    });
+  }
+
   /**
    * 備考セルをクリック → その場で入力欄にする（Excelのセル入力と同じ感覚）
    *  Enter / Tab / 欄の外をクリック … 保存
@@ -2094,6 +2128,7 @@ class UIManager {
     ta.value = before;
     ta.rows = Math.max(1, before.split('\n').length);
     td.classList.add('ship-note-editing');
+    td.style.fontSize = '';
     td.textContent = '';
     td.appendChild(ta);
     ta.focus();
@@ -2110,7 +2145,8 @@ class UIManager {
       done = true;
       const value = ta.value.replace(/\s+$/, '');
       td.classList.remove('ship-note-editing');
-      td.textContent = save ? value : before;
+      td.textContent = this._noteOneLine(save ? value : before);
+      this.fitShipmentCells(td.parentElement);
       if (!save || value === before) return;
       try {
         // 保存直前に最新の行を読み直し、備考だけを書き換える
@@ -2125,7 +2161,8 @@ class UIManager {
         }
       } catch (error) {
         console.error('備考の保存に失敗:', error);
-        td.textContent = before;
+        td.textContent = this._noteOneLine(before);
+        this.fitShipmentCells(td.parentElement);
         this.showAlert('備考の保存に失敗しました', 'danger');
       }
     };
@@ -2197,7 +2234,11 @@ class UIManager {
       </div>
       ${this._shipmentFilterBar(filters, shipments.length)}
       <div class="table-container">
-        <table class="data-table">
+        <table class="data-table ship-schedule-table">
+          <colgroup>
+            <col style="width: 13%"><col style="width: 9%"><col><col style="width: 11%">
+            <col style="width: 8%"><col style="width: 11%"><col style="width: 18%"><col style="width: 128px">
+          </colgroup>
           <thead>
             <tr>
               <th>発注番号</th>
@@ -2212,7 +2253,7 @@ class UIManager {
             <tr>
               <th>
                 <input type="text" id="filter-orderNo" class="filter-dropdown" placeholder="部分一致で絞込"
-                  value="${(filters.orderNo || '').replace(/"/g, '&quot;')}" style="width: 100%; min-width: 110px;" />
+                  value="${(filters.orderNo || '').replace(/"/g, '&quot;')}" style="width: 100%;" />
               </th>
               <th>
                 <select id="filter-productCode" class="filter-dropdown">
@@ -2255,13 +2296,13 @@ class UIManager {
                        title="在庫管理タブでこの製品の部品を表示">${s.productName}</a></td>
                 <td title="${s.orderQty !== undefined ? `発注 ${s.orderQty} / 出荷済 ${s.shippedQty || 0}` : ''}">
                   <b>${(Number(s.shipmentQuantity) || 0).toLocaleString('ja-JP')}</b>
-                  ${s.orderQty !== undefined && (s.shippedQty || 0) > 0 ? `<span style="color: var(--text-muted); font-size: 0.8rem;">（発注 ${s.orderQty}・済 ${s.shippedQty}）</span>` : ''}
+                  ${s.orderQty !== undefined && (s.shippedQty || 0) > 0 ? `<span style="color: var(--text-muted); font-size: 0.85em;">（発注 ${s.orderQty}・済 ${s.shippedQty}）</span>` : ''}
                 </td>
                 <td>${s.shipmentDate || '-'}</td>
                 <td>${s.deliveryTo || '-'}</td>
                 <td class="ship-note-cell" data-id="${this._escNote(s.id)}" title="クリックして備考を入力"
-                    onclick="uiManager.editShipmentNote(this)">${this._escNote(s.note)}</td>
-                <td>
+                    onclick="uiManager.editShipmentNote(this)">${this._escNote(this._noteOneLine(s.note))}</td>
+                <td class="ship-ops-cell">
                   <button class="btn btn-small btn-secondary" onclick="uiManager.showEditShipmentModal('${s.id}')">編集</button>
                   <button class="btn btn-small btn-danger" onclick="uiManager.deleteShipment('${s.id}')">削除</button>
                 </td>`, filters,
@@ -2269,6 +2310,14 @@ class UIManager {
         </table>
       </div>
     `;
+
+    this.fitShipmentCells();
+    if (!this._shipFitResize) {
+      // 画面の幅が変わったら縮小し直す
+      let timer;
+      this._shipFitResize = () => { clearTimeout(timer); timer = setTimeout(() => this.fitShipmentCells(), 150); };
+      window.addEventListener('resize', this._shipFitResize);
+    }
 
     document.getElementById('filter-status')?.addEventListener('change', (e) => {
       this.loadShipmentSchedule({ ...filters, status: e.target.value === '有効' ? undefined : e.target.value });
@@ -2549,7 +2598,7 @@ ${sections}
             <tr>
               <th>
                 <input type="text" id="filter-hist-orderNo" class="filter-dropdown" placeholder="部分一致で絞込"
-                  value="${(filters.orderNo || '').replace(/"/g, '&quot;')}" style="width: 100%; min-width: 110px;" />
+                  value="${(filters.orderNo || '').replace(/"/g, '&quot;')}" style="width: 100%;" />
               </th>
               <th>
                 <select id="filter-hist-productCode" class="filter-dropdown">
