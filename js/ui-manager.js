@@ -2447,8 +2447,8 @@ class UIManager {
   </div>
   <div class="cond">${esc(cond.join(' ／ '))}　　印刷日時: ${printedAt}</div>
   <table>
-    <colgroup><col style="width:16%"><col style="width:12%"><col><col style="width:10%"><col style="width:12%"><col style="width:18%"></colgroup>
-    <thead><tr><th>発注番号</th><th>製品番号</th><th>製品名</th><th>残数</th><th>希望納期</th><th>納入先</th></tr></thead>
+    <colgroup><col style="width:14%"><col style="width:11%"><col><col style="width:8%"><col style="width:11%"><col style="width:14%"><col style="width:20%"></colgroup>
+    <thead><tr><th>発注番号</th><th>製品番号</th><th>製品名</th><th>残数</th><th>希望納期</th><th>納入先</th><th>備考</th></tr></thead>
     <tbody>
       ${items.map(s => `
       <tr>
@@ -2458,6 +2458,7 @@ class UIManager {
         <td class="num"><b>${num(s.shipmentQuantity)}</b>${s.orderQty !== undefined && (s.shippedQty || 0) > 0 ? `<div class="sub">発注 ${num(s.orderQty)}・済 ${num(s.shippedQty)}</div>` : ''}</td>
         <td>${esc(s.shipmentDate || '-')}</td>
         <td>${esc(s.deliveryTo || '-')}</td>
+        <td class="note">${esc(s.note || '')}</td>
       </tr>`).join('')}
     </tbody>
   </table>
@@ -2489,6 +2490,7 @@ class UIManager {
   th, td { border: 1px solid #000; padding: 4px 6px; vertical-align: top; word-break: break-all; }
   th { background: #e5e7eb; font-weight: bold; text-align: center; }
   td.num { text-align: right; }
+  td.note { white-space: pre-wrap; word-break: break-word; }
   .sub { font-size: 9px; color: #444; }
   .tag { font-size: 9px; border: 1px solid #000; border-radius: 3px; padding: 0 3px; white-space: nowrap; }
   @media print {
