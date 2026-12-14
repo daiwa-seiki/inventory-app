@@ -936,3 +936,38 @@ body {
 }
 .edilog-advance td { background: rgba(245, 158, 11, 0.18); }
 .edilog-check td:nth-child(5) { color: #fca5a5; font-weight: 700; }
+
+/* 製品出荷予定の備考（クリックしてその場で入力） */
+#shipment-screen .data-table td.ship-note-cell {
+    min-width: 160px;
+    max-width: 320px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    cursor: text;
+    color: var(--text-primary);
+    border-left: 1px dashed var(--border-color);
+}
+#shipment-screen .data-table td.ship-note-cell:hover {
+    background: rgba(99, 102, 241, 0.12);
+    outline: 1px solid var(--primary-light);
+    outline-offset: -1px;
+}
+#shipment-screen .data-table td.ship-note-cell.ship-note-editing {
+    padding: 2px;
+    background: var(--bg-card);
+}
+.ship-note-input {
+    display: block;
+    width: 100%;
+    min-height: 1.8rem;
+    resize: none;
+    overflow: hidden;
+    padding: 0.2rem 0.5rem;
+    font: inherit;
+    font-size: 0.9rem;
+    color: var(--text-primary);
+    background: var(--bg-primary);
+    border: 2px solid var(--primary);
+    border-radius: 2px;
+    outline: none;
+}

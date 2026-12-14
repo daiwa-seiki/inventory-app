@@ -1887,7 +1887,7 @@ class UIManager {
 
   /**
    * 出荷予定・出荷履歴の共通絞り込み
-   *  keyword     : 発注番号・製品番号・製品名の部分一致（検索ボックスから）
+   *  keyword     : 発注番号・製品番号・製品名・備考の部分一致（検索ボックスから）
    *  orderNo     : 発注番号の部分一致
    *  productCode : 製品番号の完全一致
    *  productName : 製品名の部分一致
@@ -1896,7 +1896,7 @@ class UIManager {
   _filterShipments(list, filters) {
     const has = (v, q) => (v || '').toString().toLowerCase().includes(q.toLowerCase());
     return list.filter(s =>
-      (!filters.keyword || has(s.orderNo, filters.keyword) || has(s.productCode, filters.keyword) || has(s.productName, filters.keyword)) &&
+      (!filters.keyword || has(s.orderNo, filters.keyword) || has(s.productCode, filters.keyword) || has(s.productName, filters.keyword) || has(s.note, filters.keyword)) &&
       (!filters.orderNo || has(s.orderNo, filters.orderNo)) &&
       (!filters.productCode || s.productCode === filters.productCode) &&
       (!filters.productName || has(s.productName, filters.productName)) &&
@@ -1996,7 +1996,7 @@ class UIManager {
       return `
         <tbody class="ship-date-group${past ? ' ship-past-day' : ''}" data-date="${d}"${past && !pastOpen ? ' style="display: none;"' : ''}>
           <tr class="ship-date-header" data-kind="${kind}" data-date="${d}" onclick="uiManager.toggleShipmentDate(this)">
-            <td colspan="${kind === 'schedule' ? 7 : 6}">
+            <td colspan="${kind === 'schedule' ? 8 : 6}">
               <span class="ship-date-indicator">${open ? '▼' : '▶'}</span>
               <b>${d}</b>${wd ? `（${wd}）` : ''} ${badge}
               <span class="ship-date-summary">${items.length}件 ・ 出荷数 合計 ${total.toLocaleString('ja-JP')}</span>
@@ -2016,7 +2016,7 @@ class UIManager {
     const pastHeader = `
         <tbody class="ship-past-wrap">
           <tr class="ship-date-header ship-past-header" onclick="uiManager.togglePastShipments()">
-            <td colspan="7">
+            <td colspan="8">
               <span class="ship-date-indicator ship-past-indicator">${pastOpen ? '▼' : '▶'}</span>
               <b>過去の出荷予定</b> <span class="ship-date-badge ship-date-past">過去</span>
               <span class="ship-date-summary">${pastDates[0]} 〜 ${pastDates[pastDates.length - 1]} ・ ${pastDates.length}日分 ・ ${pastItems.length}件 ・ 出荷数 合計 ${pastTotal.toLocaleString('ja-JP')}</span>
@@ -2065,6 +2065,92 @@ class UIManager {
     return `
       <button class="btn btn-sm btn-secondary" onclick="uiManager.toggleAllShipmentDates(true)">▼ すべて開く</button>
       <button class="btn btn-sm btn-secondary" onclick="uiManager.toggleAllShipmentDates(false)">▶ すべて閉じる</button>`;
+  }
+
+  // ─────────────────────────────────────────────
+  // 出荷予定の備考（セルをクリックしてその場で入力）
+  // ─────────────────────────────────────────────
+
+  /** 備考などの自由入力をHTMLに出すときの文字の置き換え */
+  _escNote(t) {
+    return String(t ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  /**
+   * 備考セルをクリック → その場で入力欄にする（Excelのセル入力と同じ感覚）
+   *  Enter / Tab / 欄の外をクリック … 保存
+   *  Alt+Enter / Shift+Enter       … 改行
+   *  Esc                           … 入力を取り消して元に戻す
+   */
+  async editShipmentNote(td) {
+    if (td.querySelector('textarea')) return;   // 入力中
+    const id = td.dataset.id;
+    const s = await this.db.get('shipmentSchedules', id);
+    if (!s) return;
+    const before = s.note || '';
+
+    const ta = document.createElement('textarea');
+    ta.className = 'ship-note-input';
+    ta.value = before;
+    ta.rows = Math.max(1, before.split('\n').length);
+    td.classList.add('ship-note-editing');
+    td.textContent = '';
+    td.appendChild(ta);
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+
+    // 行数に合わせて高さを広げる
+    const fit = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 'px'; };
+    fit();
+    ta.addEventListener('input', fit);
+
+    let done = false;
+    const finish = async (save) => {
+      if (done) return;
+      done = true;
+      const value = ta.value.replace(/\s+$/, '');
+      td.classList.remove('ship-note-editing');
+      td.textContent = save ? value : before;
+      if (!save || value === before) return;
+      try {
+        // 保存直前に最新の行を読み直し、備考だけを書き換える
+        const latest = await this.db.get('shipmentSchedules', id);
+        if (!latest) throw new Error('出荷予定が見つかりません');
+        latest.note = value;
+        latest.updatedAt = Date.now();
+        await this.db.put('shipmentSchedules', latest);
+        if (this._schedulePrintList) {
+          const row = this._schedulePrintList.find(x => x.id === id);
+          if (row) row.note = value;
+        }
+      } catch (error) {
+        console.error('備考の保存に失敗:', error);
+        td.textContent = before;
+        this.showAlert('備考の保存に失敗しました', 'danger');
+      }
+    };
+
+    ta.addEventListener('click', e => e.stopPropagation());
+    ta.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;   // 日本語変換中の Enter は確定に使う
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        finish(false);
+      } else if (e.key === 'Enter' && (e.altKey || e.shiftKey)) {
+        // 改行（Alt+Enter は既定で改行が入らないので自分で入れる）
+        if (e.altKey) {
+          e.preventDefault();
+          const { selectionStart: a, selectionEnd: b } = ta;
+          ta.value = ta.value.slice(0, a) + '\n' + ta.value.slice(b);
+          ta.setSelectionRange(a + 1, a + 1);
+          fit();
+        }
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        finish(true);
+      }
+    });
+    ta.addEventListener('blur', () => finish(true));
   }
 
   // 製品出荷予定サブ画面
@@ -2120,6 +2206,7 @@ class UIManager {
               <th>残数</th>
               <th>希望納期</th>
               <th>納入先</th>
+              <th>備考</th>
               <th>操作</th>
             </tr>
             <tr>
@@ -2154,6 +2241,7 @@ class UIManager {
               </th>
               <th></th>
               <th></th>
+              <th></th>
             </tr>
           </thead>
           ${this._renderShipmentDateGroups(shipments, 'schedule', s => `
@@ -2171,11 +2259,13 @@ class UIManager {
                 </td>
                 <td>${s.shipmentDate || '-'}</td>
                 <td>${s.deliveryTo || '-'}</td>
+                <td class="ship-note-cell" data-id="${this._escNote(s.id)}" title="クリックして備考を入力"
+                    onclick="uiManager.editShipmentNote(this)">${this._escNote(s.note)}</td>
                 <td>
                   <button class="btn btn-small btn-secondary" onclick="uiManager.showEditShipmentModal('${s.id}')">編集</button>
                   <button class="btn btn-small btn-danger" onclick="uiManager.deleteShipment('${s.id}')">削除</button>
                 </td>`, filters,
-            '<tr><td colspan="7" style="text-align: center; color: #888;">出荷予定はありません</td></tr>')}
+            '<tr><td colspan="8" style="text-align: center; color: #888;">出荷予定はありません</td></tr>')}
         </table>
       </div>
     `;
@@ -2357,8 +2447,8 @@ class UIManager {
   </div>
   <div class="cond">${esc(cond.join(' ／ '))}　　印刷日時: ${printedAt}</div>
   <table>
-    <colgroup><col style="width:16%"><col style="width:12%"><col><col style="width:10%"><col style="width:12%"><col style="width:18%"></colgroup>
-    <thead><tr><th>発注番号</th><th>製品番号</th><th>製品名</th><th>残数</th><th>希望納期</th><th>納入先</th></tr></thead>
+    <colgroup><col style="width:14%"><col style="width:11%"><col><col style="width:8%"><col style="width:11%"><col style="width:14%"><col style="width:20%"></colgroup>
+    <thead><tr><th>発注番号</th><th>製品番号</th><th>製品名</th><th>残数</th><th>希望納期</th><th>納入先</th><th>備考</th></tr></thead>
     <tbody>
       ${items.map(s => `
       <tr>
@@ -2368,6 +2458,7 @@ class UIManager {
         <td class="num"><b>${num(s.shipmentQuantity)}</b>${s.orderQty !== undefined && (s.shippedQty || 0) > 0 ? `<div class="sub">発注 ${num(s.orderQty)}・済 ${num(s.shippedQty)}</div>` : ''}</td>
         <td>${esc(s.shipmentDate || '-')}</td>
         <td>${esc(s.deliveryTo || '-')}</td>
+        <td class="note">${esc(s.note || '')}</td>
       </tr>`).join('')}
     </tbody>
   </table>
@@ -2399,6 +2490,7 @@ class UIManager {
   th, td { border: 1px solid #000; padding: 4px 6px; vertical-align: top; word-break: break-all; }
   th { background: #e5e7eb; font-weight: bold; text-align: center; }
   td.num { text-align: right; }
+  td.note { white-space: pre-wrap; word-break: break-word; }
   .sub { font-size: 9px; color: #444; }
   .tag { font-size: 9px; border: 1px solid #000; border-radius: 3px; padding: 0 3px; white-space: nowrap; }
   @media print {
