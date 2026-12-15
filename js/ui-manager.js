@@ -1988,6 +1988,123 @@ class UIManager {
     ta.addEventListener('blur', () => finish(true));
   }
 
+  // ─────────────────────────────────────────────
+  // 納品先（取引先）ごとのタブ
+  //  - 取引先名は公開リポジトリに書かず、SharePoint の設定データ（appSettings: shipmentCustomers）に保存
+  //  - id 'edi' は EDI 取込に対応した取引先。customerId の無い出荷予定（EDI・Excel台帳・以前の手入力）はここに入る
+  //  - それ以外（FAX で受けて手入力する取引先）は 'c_…' の id で増やせる
+  // ─────────────────────────────────────────────
+
+  async _getShipmentCustomers() {
+    const rec = await this.db.get('appSettings', 'shipmentCustomers');
+    const list = Array.isArray(rec?.value) ? rec.value.map(c => ({ ...c })) : [];
+    if (!list.some(c => c.id === 'edi')) list.unshift({ id: 'edi', name: '' });
+    // EDI の取引先を先頭に
+    return [list.find(c => c.id === 'edi'), ...list.filter(c => c.id !== 'edi')];
+  }
+
+  _customerLabel(c) {
+    if (!c) return '（不明）';
+    return c.name || (c.id === 'edi' ? 'EDI取引先' : '（名前未設定）');
+  }
+
+  /** 出荷予定の納品先 id（未設定は EDI の取引先） */
+  _customerIdOf(s) {
+    return s.customerId || 'edi';
+  }
+
+  /** 納品先の設定ダイアログ（名前の登録・追加・削除・並べ替え） */
+  async showShipmentCustomerDialog() {
+    const esc = (t) => this._escNote(t);
+    const customers = await this._getShipmentCustomers();
+    const schedules = await this.db.getAll('shipmentSchedules');
+    const countOf = (id) => schedules.filter(s => this._customerIdOf(s) === id).length;
+
+    document.getElementById('shipment-customer-dialog')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'shipment-customer-dialog';
+    overlay.className = 'modal-overlay active';
+    const rowHtml = (c) => `
+      <div class="cust-row" data-id="${esc(c.id)}" style="display: flex; gap: 6px; align-items: center; margin-bottom: 6px;">
+        <input type="text" class="form-input cust-name" value="${esc(c.name || '')}"
+          placeholder="${c.id === 'edi' ? 'EDIで取り込む取引先の名前' : '取引先の名前'}" style="flex: 1;" />
+        ${c.id === 'edi'
+          ? '<span class="ship-date-badge" title="EDI取込・Excel受注台帳の出荷予定はこの取引先に入ります">EDI</span>'
+          : `<button class="btn btn-sm btn-secondary cust-up" title="上へ">▲</button>
+             <button class="btn btn-sm btn-danger cust-del" title="削除">✕</button>`}
+      </div>`;
+    overlay.innerHTML = `
+      <div class="modal" style="max-width: 480px;">
+        <div class="modal-header">
+          <h2 class="modal-title">⚙ 納品先の設定</h2>
+          <button class="modal-close" data-close>&times;</button>
+        </div>
+        <div class="form-hint" style="margin-bottom: var(--spacing-sm);">
+          製品出荷予定のタブに出す取引先です。名前は社内の SharePoint に保存され、全員で共有されます。
+        </div>
+        <div id="cust-list">${customers.map(rowHtml).join('')}</div>
+        <button class="btn btn-sm btn-secondary" id="cust-add" style="margin-bottom: var(--spacing-md);">➕ 取引先を追加（FAX・手入力）</button>
+        <button class="btn btn-primary" id="cust-save" style="width: 100%;">保存</button>
+      </div>`;
+    document.body.appendChild(overlay);
+
+    const listEl = overlay.querySelector('#cust-list');
+    const close = () => overlay.remove();
+    overlay.querySelector('[data-close]').addEventListener('click', close);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+
+    overlay.querySelector('#cust-add').addEventListener('click', () => {
+      listEl.insertAdjacentHTML('beforeend', rowHtml({ id: `c_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, name: '' }));
+      listEl.lastElementChild.querySelector('.cust-name').focus();
+    });
+    listEl.addEventListener('click', (e) => {
+      const row = e.target.closest('.cust-row');
+      if (!row) return;
+      if (e.target.closest('.cust-up')) {
+        const prev = row.previousElementSibling;
+        // EDI の取引先（先頭）より上には動かさない
+        if (prev && prev.dataset.id !== 'edi') listEl.insertBefore(row, prev);
+      } else if (e.target.closest('.cust-del')) {
+        const n = countOf(row.dataset.id);
+        if (n > 0) {
+          this.showAlert(`この取引先には出荷予定が ${n}件あるため削除できません（先に出荷予定を削除するか、別の納品先に変更してください）`, 'error');
+          return;
+        }
+        row.remove();
+      }
+    });
+
+    overlay.querySelector('#cust-save').addEventListener('click', async () => {
+      const rows = [...listEl.querySelectorAll('.cust-row')];
+      const value = rows.map(r => ({ id: r.dataset.id, name: r.querySelector('.cust-name').value.trim() }));
+      if (value.some(c => c.id !== 'edi' && !c.name)) {
+        this.showAlert('追加した取引先の名前を入力してください', 'error');
+        return;
+      }
+      const names = value.map(c => c.name).filter(Boolean);
+      if (new Set(names).size !== names.length) {
+        this.showAlert('同じ名前の取引先があります', 'error');
+        return;
+      }
+      try {
+        await this.db.put('appSettings', { key: 'shipmentCustomers', value });
+        this.showAlert('納品先の設定を保存しました');
+        close();
+        await this.loadShipment();
+      } catch (error) {
+        console.error('納品先の設定の保存に失敗:', error);
+        this.showAlert('納品先の設定の保存に失敗しました', 'danger');
+      }
+    });
+  }
+
+  /** 納品先タブを切り替える */
+  async switchShipmentCustomer(id) {
+    this._shipmentCustomer = id;
+    const status = this._scheduleFilters?.status;
+    await this.loadShipmentSchedule(status ? { status } : {});
+  }
+
   // 製品出荷予定サブ画面
   async loadShipmentSchedule(filters = {}) {
     const container = document.getElementById('shipment-subtab-content');
@@ -1998,7 +2115,33 @@ class UIManager {
     } catch (error) {
       console.error('出荷履歴との照合に失敗:', error);
     }
-    let shipments = await this.db.getAll('shipmentSchedules');
+    const allSchedules = await this.db.getAll('shipmentSchedules');
+
+    // 納品先タブ（既定は EDI の取引先）
+    const customers = await this._getShipmentCustomers();
+    this._shipmentCustomers = customers;
+    if (!this._shipmentCustomer || (this._shipmentCustomer !== 'all' && !customers.some(c => c.id === this._shipmentCustomer))) {
+      this._shipmentCustomer = 'edi';
+    }
+    const cur = this._shipmentCustomer;
+    const inTab = (s) => cur === 'all' || this._customerIdOf(s) === cur;
+    const customerName = (s) => this._customerLabel(customers.find(c => c.id === this._customerIdOf(s)));
+    const activeCount = (id) => allSchedules.filter(s => isActiveShipment(s) && (id === 'all' || this._customerIdOf(s) === id)).length;
+    const namesUnset = customers.every(c => !c.name);
+    const customerTabs = `
+      <div class="ship-customer-tabs">
+        ${[...customers, { id: 'all' }].map(c => `
+          <button class="ship-customer-tab ${cur === c.id ? 'active' : ''}" onclick="uiManager.switchShipmentCustomer('${c.id}')">
+            ${c.id === 'all' ? 'すべて' : this._escNote(this._customerLabel(c))}
+            ${c.id === 'edi' ? '<span class="ship-customer-edi">EDI</span>' : ''}
+            <span class="ship-customer-count">${activeCount(c.id)}</span>
+          </button>`).join('')}
+        <button class="btn btn-sm btn-secondary ship-customer-setting" onclick="uiManager.showShipmentCustomerDialog()"
+          title="タブに出す取引先の名前を登録・追加">⚙ 納品先の設定</button>
+      </div>
+      ${namesUnset ? `<div class="form-hint" style="margin-bottom: var(--spacing-sm);">「⚙ 納品先の設定」で取引先の名前を登録し、FAXで受ける取引先を追加すると、タブで分けて表示できます。</div>` : ''}`;
+
+    let shipments = allSchedules.filter(inTab);
 
     shipments.sort((a, b) => {
       const dateCompare = new Date(a.shipmentDate) - new Date(b.shipmentDate);
@@ -2018,22 +2161,24 @@ class UIManager {
     // 印刷用に「今見えている行」を覚えておく（絞り込み・状態をそのまま反映）
     this._schedulePrintList = shipments;
 
-    const allShipments = (await this.db.getAll('shipmentSchedules')).filter(isActiveShipment);
+    const allShipments = allSchedules.filter(s => isActiveShipment(s) && inTab(s));
     const uniqueProductCodes = [...new Set(allShipments.map(s => s.productCode))].sort();
     const uniqueProductNames = [...new Set(allShipments.map(s => s.productName))].sort();
     const uniqueShipmentDates = [...new Set(allShipments.map(s => s.shipmentDate))].sort();
 
     container.innerHTML = `
+      ${customerTabs}
       <div class="ship-toolbar">
         <div class="ship-toolbar-left">${this._shipmentDateButtons()}</div>
         <select id="filter-status" class="filter-dropdown" title="状態で絞り込み" style="width: auto;">
           ${['有効', '要確認', '完了', '取消', 'すべて'].map(v => `<option value="${v}" ${statusFilter === v ? 'selected' : ''}>${v === '有効' ? '有効（残あり）' : v}</option>`).join('')}
         </select>
         ${needsCheckCount > 0 && statusFilter !== '要確認' ? `<button class="btn btn-sm btn-danger" title="要確認の行だけを表示" onclick="uiManager.loadShipmentSchedule({ status: '要確認' })">⚠ 要確認 ${needsCheckCount}件</button>` : ''}
+        ${cur === 'edi' ? `
         <input type="file" id="edi-import-input" accept=".csv" multiple style="display: none;" />
         <input type="file" id="ledger-import-input" accept=".xlsm,.xlsx" style="display: none;" />
         <button id="import-edi-btn" class="btn btn-sm btn-accent" title="EDIのCSV（複数選択可）">📥 EDI取込</button>
-        <button id="import-ledger-btn" class="btn btn-sm btn-secondary" title="Excel受注台帳で出荷予定を置き換え">📗 Excel受注台帳から取込</button>
+        <button id="import-ledger-btn" class="btn btn-sm btn-secondary" title="Excel受注台帳で、この取引先の出荷予定を置き換え">📗 Excel受注台帳から取込</button>` : ''}
         <button class="btn btn-sm btn-secondary" title="日付を選んで出荷予定を印刷" onclick="uiManager.showShipmentPrintDialog()">🖨 印刷</button>
         <button class="btn btn-sm btn-primary" onclick="uiManager.showAddShipmentModal()">➕ 出荷予定を追加</button>
       </div>
@@ -2051,7 +2196,7 @@ class UIManager {
               <th>製品名</th>
               <th>残数</th>
               <th>希望納期</th>
-              <th>納入先</th>
+              <th>${cur === 'all' ? '納品先・納入先' : '納入先'}</th>
               <th>備考</th>
               <th>操作</th>
             </tr>
@@ -2104,7 +2249,7 @@ class UIManager {
                   ${s.orderQty !== undefined && (s.shippedQty || 0) > 0 ? `<span style="color: var(--text-muted); font-size: 0.85em;">（発注 ${s.orderQty}・済 ${s.shippedQty}）</span>` : ''}
                 </td>
                 <td>${s.shipmentDate || '-'}</td>
-                <td>${s.deliveryTo || '-'}</td>
+                <td>${cur === 'all' ? `<span class="ship-customer-badge">${this._escNote(customerName(s))}</span> ` : ''}${s.deliveryTo || (cur === 'all' ? '' : '-')}</td>
                 <td class="ship-note-cell" data-id="${this._escNote(s.id)}" title="クリックして備考を入力"
                     onclick="uiManager.editShipmentNote(this)">${this._escNote(this._noteOneLine(s.note))}</td>
                 <td class="ship-ops-cell">
@@ -2280,6 +2425,8 @@ class UIManager {
     // 絞り込み条件（印刷物にも書いておく）
     const f = this._scheduleFilters || {};
     const cond = [];
+    const cur = this._shipmentCustomer || 'edi';
+    cond.push(`納品先: ${cur === 'all' ? 'すべて' : this._customerLabel((this._shipmentCustomers || []).find(c => c.id === cur))}`);
     cond.push(`状態: ${f.status || '有効（残あり）'}`);
     if (f.keyword) cond.push(`キーワード「${f.keyword}」`);
     if (f.orderNo) cond.push(`発注番号「${f.orderNo}」`);
@@ -2472,8 +2619,8 @@ ${sections}
     });
   }
 
-  // 出荷予定追加モーダルを表示
-  showAddShipmentModal() {
+  // 出荷予定追加モーダルを表示（納品先は今開いているタブ）
+  async showAddShipmentModal() {
     this.currentShipmentId = null;
     document.getElementById('shipment-modal-title').textContent = '出荷予定を追加';
     document.getElementById('shipment-order-no').value = '';
@@ -2481,15 +2628,36 @@ ${sections}
     document.getElementById('shipment-product-name').value = '';
     document.getElementById('shipment-quantity').value = '';
     document.getElementById('shipment-date').value = '';
+    const cur = this._shipmentCustomer && this._shipmentCustomer !== 'all' ? this._shipmentCustomer : 'edi';
+    await this._fillShipmentCustomerSelect(cur);
     document.getElementById('shipment-modal').classList.add('active');
 
     // 製品マスタ連携のイベントリスナーを設定
-    this.setupShipmentProductAutocomplete();
+    await this.setupShipmentProductAutocomplete();
+    // FAXの手入力では製品名から入れることが多いので、そこにカーソルを置く
+    if (cur !== 'edi') document.getElementById('shipment-product-name')?.focus();
   }
 
-  // 製品マスタ連携のオートコンプリート設定（cloneNodeでリスナー重複を防ぐ）
+  /** 出荷予定モーダルの「納品先」の選択肢を作る */
+  async _fillShipmentCustomerSelect(selectedId) {
+    const customers = await this._getShipmentCustomers();
+    const sel = document.getElementById('shipment-customer');
+    if (!sel) return;
+    sel.innerHTML = customers.map(c =>
+      `<option value="${this._escNote(c.id)}" ${c.id === selectedId ? 'selected' : ''}>${this._escNote(this._customerLabel(c))}${c.id === 'edi' ? '（EDI）' : ''}</option>`
+    ).join('');
+  }
+
+  /**
+   * 製品マスタ連携のオートコンプリート設定（cloneNodeでリスナー重複を防ぐ）
+   *  - 製品番号を入れると製品名を自動で入れる
+   *  - 製品名は「あいまい検索」で候補を出す（一部だけ・ひらがな・記号なし・多少の打ち間違いでも可）
+   *    選んだ納品先に過去出した製品ほど上に並べる
+   *  - ↑↓ で選び、Enter で決定、Esc で閉じる
+   */
   async setupShipmentProductAutocomplete() {
     const suggestionsDiv = document.getElementById('shipment-product-suggestions');
+    suggestionsDiv.style.display = 'none';
 
     // 既存リスナーを完全に除去するため入力欄をcloneで置き換える
     const oldCodeInput = document.getElementById('shipment-product-code');
@@ -2502,61 +2670,116 @@ ${sections}
 
     const productCodeInput = document.getElementById('shipment-product-code');
     const productNameInput = document.getElementById('shipment-product-name');
+    const customerSelect = document.getElementById('shipment-customer');
 
-    // 製品マスタを取得
-    const products = await this.db.getAll('products');
+    // 製品マスタと、納品先ごとの出荷回数（よく出す製品を上に）
+    const [products, schedules, history] = await Promise.all([
+      this.db.getAll('products'),
+      this.db.getAll('shipmentSchedules'),
+      this.db.getAll('shipmentHistory')
+    ]);
+    const usedBy = new Map();   // 納品先id → Map(製品番号 → 回数)
+    const countUse = (cid, code) => {
+      if (!code) return;
+      if (!usedBy.has(cid)) usedBy.set(cid, new Map());
+      const m = usedBy.get(cid);
+      m.set(code, (m.get(code) || 0) + 1);
+    };
+    schedules.forEach(s => countUse(this._customerIdOf(s), s.productCode));
+    // 出荷履歴には納品先が無いので、全体の回数として少しだけ加点する
+    history.forEach(h => countUse('*', h.productCode));
 
+    const esc = (t) => this._escNote(t);
+    const fillFromCode = () => {
+      const code = productCodeInput.value.trim();
+      if (!code) return;
+      const product = products.find(p => p.productCode === code);
+      if (product) productNameInput.value = product.productName;
+    };
     // 製品番号入力時: 製品名を自動設定
-    productCodeInput.addEventListener('blur', async () => {
-      const code = productCodeInput.value.trim();
-      if (!code) { productNameInput.value = ''; return; }
-      const product = products.find(p => p.productCode === code);
-      if (product) productNameInput.value = product.productName;
-    });
-    productCodeInput.addEventListener('change', async () => {
-      const code = productCodeInput.value.trim();
-      if (!code) { productNameInput.value = ''; return; }
-      const product = products.find(p => p.productCode === code);
-      if (product) productNameInput.value = product.productName;
-    });
+    productCodeInput.addEventListener('blur', fillFromCode);
+    productCodeInput.addEventListener('change', fillFromCode);
 
-    // 製品名入力時: オートコンプリートを表示
-    productNameInput.addEventListener('input', () => {
-      const query = productNameInput.value.toLowerCase().trim();
-      if (!query) { suggestionsDiv.style.display = 'none'; return; }
+    let matches = [];
+    let selected = -1;
 
-      const matches = products.filter(p =>
-        p.productName.toLowerCase().includes(query) ||
-        p.productCode.toLowerCase().includes(query)
-      ).slice(0, 10);
+    const close = () => { suggestionsDiv.style.display = 'none'; selected = -1; };
+    const choose = (i) => {
+      const p = matches[i];
+      if (!p) return;
+      productCodeInput.value = p.productCode;
+      productNameInput.value = p.productName;
+      close();
+      document.getElementById('shipment-quantity')?.focus();
+    };
+    const highlight = () => {
+      suggestionsDiv.querySelectorAll('.autocomplete-item').forEach((el, i) => {
+        el.classList.toggle('selected', i === selected);
+        if (i === selected) el.scrollIntoView({ block: 'nearest' });
+      });
+    };
 
-      if (matches.length === 0) { suggestionsDiv.style.display = 'none'; return; }
+    const show = () => {
+      const query = productNameInput.value.trim();
+      if (!query) { close(); return; }
+      const cid = customerSelect?.value || 'edi';
+      const mine = usedBy.get(cid) || new Map();
+      const all = usedBy.get('*') || new Map();
+      matches = FuzzyMatch.search(query, products, p => [p.productName, p.productCode], {
+        limit: 10,
+        bonus: p => Math.min(60, (mine.get(p.productCode) || 0) * 15) + Math.min(20, (all.get(p.productCode) || 0) * 2)
+      }).map(r => r.item);
 
-      suggestionsDiv.innerHTML = matches.map(p => `
-        <div class="autocomplete-item" data-code="${p.productCode}" data-name="${p.productName}">
-          <div>${p.productName}</div>
-          <div class="autocomplete-item-code">${p.productCode}</div>
+      if (matches.length === 0) {
+        suggestionsDiv.innerHTML = '<div class="autocomplete-item" style="color: var(--text-muted); cursor: default;">製品マスタに見つかりません</div>';
+        suggestionsDiv.style.display = 'block';
+        matches = [];
+        selected = -1;
+        return;
+      }
+      selected = 0;
+      suggestionsDiv.innerHTML = matches.map((p, i) => `
+        <div class="autocomplete-item" data-i="${i}">
+          <div>${esc(p.productName)}</div>
+          <div class="autocomplete-item-code">${esc(p.productCode)}${(mine.get(p.productCode) || 0) > 0 ? '　・この納品先で使用あり' : ''}</div>
         </div>
       `).join('');
       suggestionsDiv.style.display = 'block';
+      highlight();
+    };
 
-      suggestionsDiv.querySelectorAll('.autocomplete-item').forEach(item => {
-        item.addEventListener('click', () => {
-          productCodeInput.value = item.dataset.code;
-          productNameInput.value = item.dataset.name;
-          suggestionsDiv.style.display = 'none';
-        });
-      });
+    // 製品名入力時: あいまい検索で候補を表示
+    productNameInput.addEventListener('input', show);
+    productNameInput.addEventListener('focus', () => { if (productNameInput.value.trim()) show(); });
+    productNameInput.addEventListener('keydown', (e) => {
+      if (suggestionsDiv.style.display === 'none' || matches.length === 0) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        selected = (selected + 1) % matches.length;
+        highlight();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        selected = (selected - 1 + matches.length) % matches.length;
+        highlight();
+      } else if (e.key === 'Enter' && !e.isComposing) {
+        // 日本語変換の確定 Enter では選ばない
+        e.preventDefault();
+        choose(selected < 0 ? 0 : selected);
+      } else if (e.key === 'Escape') {
+        e.stopPropagation();
+        close();
+      }
     });
+    // mousedown で選ぶ（blur より先に動くので、閉じる前に確実に選べる）
+    suggestionsDiv.onmousedown = (e) => {
+      const item = e.target.closest('.autocomplete-item[data-i]');
+      if (!item) return;
+      e.preventDefault();
+      choose(Number(item.dataset.i));
+    };
 
     // フォーカスが外れたらドロップダウンを閉じる
-    productNameInput.addEventListener('blur', () => {
-      setTimeout(() => {
-        if (!suggestionsDiv.contains(document.activeElement)) {
-          suggestionsDiv.style.display = 'none';
-        }
-      }, 200);
-    });
+    productNameInput.addEventListener('blur', () => setTimeout(close, 150));
   }
 
   // 出荷予定編集モーダルを表示
@@ -2571,10 +2794,11 @@ ${sections}
       document.getElementById('shipment-product-name').value = shipment.productName;
       document.getElementById('shipment-quantity').value = shipment.shipmentQuantity;
       document.getElementById('shipment-date').value = shipment.shipmentDate;
+      await this._fillShipmentCustomerSelect(this._customerIdOf(shipment));
       document.getElementById('shipment-modal').classList.add('active');
 
       // 製品マスタ連携のイベントリスナーを設定
-      this.setupShipmentProductAutocomplete();
+      await this.setupShipmentProductAutocomplete();
     }
   }
 
@@ -2585,6 +2809,7 @@ ${sections}
     const quantity = document.getElementById('shipment-quantity').value;
     const shipmentDate = document.getElementById('shipment-date').value;
     const orderNo = OrderManager.normalizeOrderNo(document.getElementById('shipment-order-no').value);
+    const customerId = document.getElementById('shipment-customer')?.value || 'edi';
 
     const shipment = new ShipmentSchedule(
       productCode,
@@ -2611,6 +2836,7 @@ ${sections}
         productCode: data.productCode,
         productName: data.productName,
         shipmentDate: data.shipmentDate,
+        customerId,
         status: existing.status || '有効',
         updatedAt: Date.now()
       };
@@ -2632,6 +2858,7 @@ ${sections}
         }
         data.id = orderNo;
       }
+      data.customerId = customerId;
       data.orderQty = Number(quantity);
       data.shippedQty = 0;
       data.status = '有効';
@@ -2644,6 +2871,8 @@ ${sections}
       await this.db.put('shipmentSchedules', data);
       this.showAlert(this.currentShipmentId ? '出荷予定を更新しました' : '出荷予定を追加しました');
       this.closeAllModals();
+      // 保存した納品先のタブを開く（「すべて」タブはそのまま）
+      if (this._shipmentCustomer !== 'all') this._shipmentCustomer = customerId;
       await this.loadShipment();
     } catch (error) {
       console.error('出荷予定の保存に失敗:', error);
@@ -2840,7 +3069,7 @@ ${sections}
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
-    if (!confirm(`「${file.name}」の受注台帳で、出荷予定をすべて置き換えます。\n今の出荷予定は消えます。よろしいですか？`)) return;
+    if (!confirm(`「${file.name}」の受注台帳で、EDI取引先の出荷予定をすべて置き換えます。\n今のEDI取引先の出荷予定は消えます（FAX・手入力の取引先の出荷予定は残ります）。よろしいですか？`)) return;
     try {
       this.showAlert('Excel受注台帳を読み込み中…', 'info');
       const result = await orderManager.importLedgerExcel(file);

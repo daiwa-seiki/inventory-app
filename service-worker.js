@@ -2,7 +2,7 @@
 // 方針: 常にサーバーの最新ファイルを使う（ネットワーク優先）。
 //       サーバーに繋がらない時だけ、前回のファイルで画面を表示する。
 //       データ（/api/）はキャッシュしない。
-const CACHE_NAME = 'inventory-management-v6';
+const CACHE_NAME = 'inventory-management-v7';
 const urlsToCache = [
     './',
     './index.html',
@@ -14,6 +14,7 @@ const urlsToCache = [
     './js/inventory-logic.js',
     './js/cost-calculator.js',
     './js/excel-manager.js',
+    './js/fuzzy-match.js',
     './js/search-manager.js',
     './js/order-manager.js',
     './js/purchase-manager.js',

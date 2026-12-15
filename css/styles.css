@@ -777,6 +777,64 @@ body {
     flex-shrink: 0;
 }
 
+/* 製品出荷予定: 納品先（取引先）ごとのタブ */
+.ship-customer-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: var(--spacing-sm);
+}
+.ship-customer-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    font-size: 0.9rem;
+    cursor: pointer;
+}
+.ship-customer-tab:hover {
+    background: var(--bg-hover);
+}
+.ship-customer-tab.active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+    font-weight: 700;
+}
+.ship-customer-count {
+    min-width: 1.6em;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: rgba(127, 127, 127, 0.18);
+    font-size: 0.8rem;
+    text-align: center;
+}
+.ship-customer-tab.active .ship-customer-count {
+    background: rgba(255, 255, 255, 0.25);
+}
+.ship-customer-edi {
+    font-size: 0.7rem;
+    padding: 0 5px;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    opacity: 0.8;
+}
+.ship-customer-setting {
+    margin-left: auto;
+}
+.ship-customer-badge {
+    display: inline-block;
+    padding: 0 6px;
+    border-radius: 4px;
+    background: var(--bg-hover);
+    font-size: 0.8rem;
+}
+
 /* フィルタードロップダウン */
 .filter-dropdown {
     display: block;

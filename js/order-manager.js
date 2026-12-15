@@ -17,6 +17,8 @@
  *  shipmentQuantity … 残数（= 発注数量 - 出荷済数。在庫の引当計算に使う）
  *  shipmentDate     … 希望納期（YYYY-MM-DD）
  *  deliveryTo       … 納入先（EDI: 注文受諾時納入先名。空なら 納入先名）
+ *  customerId       … 納品先（取引先）。'edi' か、FAX・手入力の取引先の id。無ければ 'edi' とみなす
+ *                     （取引先名は appSettings の shipmentCustomers。公開リポジトリに社名を書かないため）
  *  status           … 有効 / 取消 / 完了
  *  needsCheck       … 要確認の理由（空なら問題なし）
  *  rev              … EDIの明細更新回数（同じEDIを二度取り込んでも二重反映しないため）
@@ -337,6 +339,7 @@ class OrderManager {
                     shipmentDate: rec.dueDate,
                     orderDate: rec.orderDate,
                     deliveryTo: rec.deliveryTo,
+                    customerId: 'edi',   // EDI で届く取引先（納品先タブ）
                     status: rec.kubun === '3' ? '取消' : '有効',
                     needsCheck: '',
                     createdAt: importedAt
@@ -529,6 +532,7 @@ class OrderManager {
                 shipmentDate: toYmd(r[col('希望納期')]),
                 orderDate: col('発注日') >= 0 ? toYmd(r[col('発注日')]) : null,
                 deliveryTo: col('納入先') >= 0 ? str(r[col('納入先')]) : '',
+                customerId: 'edi',   // 受注台帳は EDI の取引先のもの
                 status,
                 needsCheck: col('要確認') >= 0 ? str(r[col('要確認')]) : '',
                 rev: col('EDI更新回数') >= 0 ? num(r[col('EDI更新回数')]) : 0,
@@ -563,9 +567,14 @@ class OrderManager {
         const active = [...byId.values()].filter(isActiveShipment);
         const remainTotal = active.reduce((a, s) => a + s.shipmentQuantity, 0);
 
+        // FAX・手入力の取引先（EDI 以外）の出荷予定は置き換えずに残す
+        const keep = (await this.db.getAll('shipmentSchedules'))
+            .filter(s => s.customerId && s.customerId !== 'edi' && !byId.has(s.id));
+
         await this.db.batch([
             { op: 'clearStore', store: 'shipmentSchedules' },
             ...[...byId.values()].map(data => ({ op: 'put', store: 'shipmentSchedules', data })),
+            ...keep.map(data => ({ op: 'put', store: 'shipmentSchedules', data })),
             ...(baseDate ? [{ op: 'put', store: 'appSettings', data: { key: 'orderBaseDate', value: baseDate } }] : []),
             {
                 op: 'put', store: 'ediLog', data: {
