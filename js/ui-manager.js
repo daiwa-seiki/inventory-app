@@ -2193,6 +2193,13 @@ class UIManager {
   // 製品出荷予定サブ画面
   async loadShipmentSchedule(filters = {}) {
     const container = document.getElementById('shipment-subtab-content');
+    // 出荷履歴にある発注番号が出荷予定に残っていたら、ここで完了にする（同じ発注番号を両方に残さない）
+    try {
+      const closed = await orderManager.closeShippedSchedules();
+      if (closed > 0) this.showAlert(`出荷履歴にある発注番号 ${closed}件を、出荷予定から外しました（完了）`);
+    } catch (error) {
+      console.error('出荷履歴との照合に失敗:', error);
+    }
     let shipments = await this.db.getAll('shipmentSchedules');
 
     shipments.sort((a, b) => {
@@ -2818,6 +2825,11 @@ ${sections}
       if (orderNo) {
         if (await this.db.get('shipmentSchedules', orderNo)) {
           this.showAlert(`発注番号 ${orderNo} はすでに登録されています`, 'danger');
+          return;
+        }
+        const shipped = OrderManager.shippedOrderNos(await this.db.getAll('shipmentHistory'));
+        if (shipped.has(orderNo)) {
+          this.showAlert(`発注番号 ${orderNo} は製品出荷履歴にあるため、出荷予定には追加できません`, 'danger');
           return;
         }
         data.id = orderNo;

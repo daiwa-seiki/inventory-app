@@ -5,6 +5,8 @@
  *  - EDI取込        : EDIのCSV（Shift_JIS）を読み、新規・変更・取消を出荷予定に反映
  *  - Excel台帳取込  : Excel受注台帳（.xlsm）の「受注台帳」シートを初期データとして読み込む
  *  - 出荷の反映     : 出荷履歴の取込で、発注番号が一致する出荷予定の残数を減らす
+ *  - 出荷済の除外   : 出荷履歴にある発注番号は、数量に関係なく出荷予定を「完了」にする
+ *                     （同じ発注番号が出荷履歴と出荷予定の両方に残らないようにする。分納の残も打ち切る）
  *
  * 出荷予定1件のデータ:
  *  id / orderNo     … 発注番号-明細番号（キー）
@@ -95,6 +97,60 @@ class OrderManager {
         const remaining = Math.max(0, s.orderQty - s.shippedQty);
         s.shipmentQuantity = s.status === '有効' ? remaining : 0;
         return s;
+    }
+
+    /** 出荷履歴に載っている発注番号（数量が1以上の行）の一覧 */
+    static shippedOrderNos(history) {
+        return new Set(history
+            .filter(h => h.orderNo && (Number(h.shipmentQuantity) || 0) > 0)
+            .map(h => OrderManager.normalizeOrderNo(h.orderNo)));
+    }
+
+    /**
+     * 出荷履歴にある発注番号の出荷予定（有効）を「完了」にする
+     * @returns {number|false} 打ち切った残数（変更しなかったときは false）
+     */
+    static closeIfShipped(s, shippedSet) {
+        if (!s || (s.status || '有効') !== '有効' || !shippedSet.has(s.id)) return false;
+        const cut = Math.max(0, (Number(s.orderQty) || 0) - (Number(s.shippedQty) || 0));
+        s.status = '完了';
+        if (s.needsCheck === '完了扱いの注文に変更が来た。要確認') s.needsCheck = '';
+        OrderManager.recalc(s);
+        return cut;
+    }
+
+    /**
+     * いま保存されている出荷予定のうち、出荷履歴にある発注番号のものを「完了」にする
+     * （出荷予定の画面を開いたときに呼ぶ。直すものが無ければ何も書き込まない）
+     * @returns {Promise<number>} 完了にした件数
+     */
+    async closeShippedSchedules() {
+        const [schedules, history] = await Promise.all([
+            this.db.getAll('shipmentSchedules'),
+            this.db.getAll('shipmentHistory')
+        ]);
+        const shippedSet = OrderManager.shippedOrderNos(history);
+        const at = Date.now();
+        const ops = [];
+        let n = 0;
+        for (const orig of schedules) {
+            const s = { ...orig };
+            const cut = OrderManager.closeIfShipped(s, shippedSet);
+            if (cut === false) continue;
+            s.updatedAt = at;
+            n++;
+            ops.push({ op: 'put', store: 'shipmentSchedules', data: s });
+            ops.push({
+                op: 'put', store: 'ediLog', data: {
+                    id: `EDI_${at}_C${String(n).padStart(4, '0')}`,
+                    importedAt: at, fileName: '出荷履歴との照合', orderNo: s.id, kubun: '出荷', result: '完了',
+                    content: `出荷履歴にある発注番号のため完了` + (cut > 0 ? `（残 ${cut} を打ち切り）` : ''),
+                    productCode: s.productCode, productName: s.productName, mjsDone: true
+                }
+            });
+        }
+        if (ops.length) await this.db.batch(ops);
+        return n;
     }
 
     /** Shift_JIS のファイルを文字列で読む */
@@ -328,7 +384,8 @@ class OrderManager {
         }
 
         // 3.5) 出荷履歴が先に取り込まれていた発注番号（出荷予定に無かったもの）を、ここで反映する
-        const pendingHistory = (await this.db.getAll('shipmentHistory'))
+        const allHistory = await this.db.getAll('shipmentHistory');
+        const pendingHistory = allHistory
             .filter(h => h.orderNo && h.applied === false && map.has(h.orderNo));
         const historyUpdates = [];
         let lateApplied = 0;
@@ -357,6 +414,22 @@ class OrderManager {
             });
         }
 
+        // 3.6) 出荷履歴にある発注番号は、数量に関係なく完了にする（分納の残も打ち切る）
+        const shippedSet = OrderManager.shippedOrderNos(allHistory);
+        let closedByHistory = 0;
+        for (const s of changed.values()) {
+            const cut = OrderManager.closeIfShipped(s, shippedSet);
+            if (cut === false) continue;
+            closedByHistory++;
+            logs.push({
+                id: `EDI_${importedAt}_${String(logs.length + 1).padStart(4, '0')}`,
+                importedAt, fileName: '出荷履歴との照合', orderNo: s.id,
+                kubun: '出荷', result: '完了',
+                content: `出荷履歴にある発注番号のため完了` + (cut > 0 ? `（残 ${cut} を打ち切り）` : ''),
+                productCode: s.productCode, productName: s.productName, mjsDone: true
+            });
+        }
+
         // 4) まとめて保存（全部成功 or 全部取り消し）
         const ops = [
             ...historyUpdates.map(data => ({ op: 'put', store: 'shipmentHistory', data })),
@@ -380,7 +453,8 @@ class OrderManager {
             counts: cnt,
             message: `EDI取込完了（${fileList.length}ファイル・${recs.length}行）: ` +
                 `新規 ${cnt.new}・更新 ${cnt.upd}・取消 ${cnt.can}・反映済のためスキップ ${cnt.skip}・要確認 ${cnt.chk}` +
-                (lateApplied ? `、先に取り込まれていた出荷 ${lateApplied}件を反映` : '') + `（${sec}秒）`
+                (lateApplied ? `、先に取り込まれていた出荷 ${lateApplied}件を反映` : '') +
+                (closedByHistory ? `、出荷履歴にあるため完了 ${closedByHistory}件` : '') + `（${sec}秒）`
         };
     }
 
@@ -475,6 +549,17 @@ class OrderManager {
         }
 
         const byId = new Map(list.map(s => [s.id, s]));   // 重複は後の行を採用
+
+        // 出荷履歴にある発注番号は、台帳で残があっても完了にする
+        const shippedSet = OrderManager.shippedOrderNos(await this.db.getAll('shipmentHistory'));
+        let closedByHistory = 0;
+        for (const s of byId.values()) {
+            if (OrderManager.closeIfShipped(s, shippedSet) !== false) closedByHistory++;
+        }
+        const cntFinal = { 有効: 0, 完了: 0, 取消: 0 };
+        for (const s of byId.values()) cntFinal[s.status] = (cntFinal[s.status] || 0) + 1;
+        Object.assign(cnt, cntFinal);
+
         const active = [...byId.values()].filter(isActiveShipment);
         const remainTotal = active.reduce((a, s) => a + s.shipmentQuantity, 0);
 
@@ -486,7 +571,8 @@ class OrderManager {
                 op: 'put', store: 'ediLog', data: {
                     id: `EDI_${importedAt}_0000`, importedAt, fileName: file.name, orderNo: '(全体)',
                     kubun: '初期取込', result: '置き換え',
-                    content: `Excel受注台帳から ${byId.size}行（有効 ${cnt.有効}・完了 ${cnt.完了}・取消 ${cnt.取消}）。基準日 ${OrderManager.fmtDate(baseDate)}`,
+                    content: `Excel受注台帳から ${byId.size}行（有効 ${cnt.有効}・完了 ${cnt.完了}・取消 ${cnt.取消}）。基準日 ${OrderManager.fmtDate(baseDate)}` +
+                        (closedByHistory ? `。出荷履歴にあるため完了 ${closedByHistory}行` : ''),
                     productCode: '', productName: '', mjsDone: true
                 }
             }
@@ -496,7 +582,8 @@ class OrderManager {
             success: true,
             errors,
             message: `Excel受注台帳を取り込みました: ${byId.size}行（有効 ${cnt.有効}・完了 ${cnt.完了}・取消 ${cnt.取消}）、` +
-                `注残 ${active.length}行・${remainTotal.toLocaleString('ja-JP')}個。基準日 ${OrderManager.fmtDate(baseDate)}`
+                `注残 ${active.length}行・${remainTotal.toLocaleString('ja-JP')}個。基準日 ${OrderManager.fmtDate(baseDate)}` +
+                (closedByHistory ? `<br>出荷履歴にある発注番号 ${closedByHistory}行は完了にしました` : '')
         };
     }
 
@@ -532,9 +619,10 @@ class OrderManager {
             s.shippedQty = (Number(s.shippedQty) || 0) + h.shipmentQuantity;
             const after = Math.max(0, s.orderQty - s.shippedQty);
             let content = `出荷 ${h.shipmentQuantity}個（${OrderManager.fmtDate(h.shipmentDate)}）残 ${before}→${after}`;
-            if (s.status === '有効' && after === 0) {
+            // 出荷履歴に載った発注番号は、残があっても完了にする（分納の残も打ち切る）
+            if (s.status === '有効') {
                 s.status = '完了';
-                content += ' → 完了';
+                content += after === 0 ? ' → 完了' : ` → 完了（出荷履歴ありのため残 ${after} を打ち切り）`;
                 completed++;
             }
             const addCheck = (msg) => {
