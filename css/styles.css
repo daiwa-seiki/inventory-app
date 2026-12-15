@@ -1137,3 +1137,20 @@ body {
     border-radius: 4px;
     font-size: 0.9rem;
 }
+.po-url-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+.po-url-row .form-input {
+    flex: 1;
+    min-width: 0;
+}
+.po-url-row .btn {
+    white-space: nowrap;
+}
+.po-url {
+    display: inline-block;
+    margin-top: 2px;
+    margin-right: 6px;
+}
