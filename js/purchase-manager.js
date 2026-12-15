@@ -1,0 +1,412 @@
+/**
+ * 発注記録（購入品・注文）の処理（画面に依存しない部分）
+ *
+ * 【考え方】設計メモ「在庫管理システム 発注記録機能 設計メモ」（2026-12-15）
+ *  - 「買う物（購入品）」と「作る部品」を分ける。材料は複数の部品で共通に使うことが多いため、
+ *    価格の履歴は購入品に集まるようにする
+ *  - 注文 ＝ ヘッダー（発注日・購入先・通貨・為替…）＋ 明細（購入品・数量・単価…）
+ *    明細は注文の中に持つ（1回の保存で注文全体がそろい、途中で切れない）
+ *  - 単価は税抜で統一。比べるのは明細の単価（円換算）だけで、送料は参考として持つだけ
+ *  - 外貨（中国外注は基本ドル建て）は、支払った円 ÷ 支払った外貨 で為替レートを逆算する
+ *  - 到着したら、明細の「対象部品」の在庫に 数量 × 部品換算 を足す（材料そのものの在庫は持たない）
+ *  - 分納はほとんど無いので、1つの明細は1回で届く前提
+ *
+ * 【保存先】
+ *  purchaseItems  : 購入品 { id, kind, name, unit, note, createdAt, createdBy }
+ *  purchaseOrders : 注文   { id, orderDate, orderedBy, vendorName, vendorCode, method, status,
+ *                           vendorOrderNo, currency, fxRate, paidForeign, paidJPY, shipping,
+ *                           expectedDate, arrivedDate, memo, attachments[], lines[], … }
+ *     lines[] : { lineId, itemId, itemName, itemKind, description, url, qty, unit,
+ *                 unitPrice(注文の通貨・税抜), partCode, yield, drawingRev, stockAdded }
+ */
+
+const PURCHASE_KINDS = ['材料', '外注加工品', '市販品'];
+const PURCHASE_METHODS = ['通販', 'FAX', 'メール', '海外外注', 'その他'];
+const PURCHASE_STATUS = { ORDERED: '発注済', ARRIVED: '到着済', CANCELED: '取消' };
+const PURCHASE_CURRENCIES = ['JPY', 'USD', 'CNY'];
+
+class PurchaseManager {
+    constructor(db) {
+        this.db = db;
+    }
+
+    static newId(prefix) {
+        return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    static today() {
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
+    static num(v) {
+        const n = parseFloat(String(v ?? '').replace(/,/g, ''));
+        return Number.isFinite(n) ? n : 0;
+    }
+
+    /** 名前の比べ方（全角/半角・空白の違いを無視） */
+    static nameKey(t) {
+        return String(t ?? '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+    }
+
+    // ------------------------------------------------------------
+    // 金額
+    // ------------------------------------------------------------
+
+    /** 注文の明細合計（注文の通貨・税抜） */
+    static goodsTotal(order) {
+        return (order.lines || []).reduce((a, l) => a + PurchaseManager.num(l.qty) * PurchaseManager.num(l.unitPrice), 0);
+    }
+
+    /**
+     * 為替レート（1外貨＝何円）
+     *  円のとき 1 ／ 支払った円と外貨が両方あれば逆算 ／ それ以外は入力されたレート
+     */
+    static rateOf(order) {
+        if (!order.currency || order.currency === 'JPY') return 1;
+        const paidJPY = PurchaseManager.num(order.paidJPY);
+        const paidForeign = PurchaseManager.num(order.paidForeign);
+        if (paidJPY > 0 && paidForeign > 0) return paidJPY / paidForeign;
+        return PurchaseManager.num(order.fxRate);
+    }
+
+    /** 明細の円換算単価（税抜）。レートが分からなければ null */
+    static unitPriceJPY(order, line) {
+        const price = PurchaseManager.num(line.unitPrice);
+        if (!(price > 0)) return null;
+        const rate = PurchaseManager.rateOf(order);
+        if (!(rate > 0)) return null;
+        return price * rate;
+    }
+
+    // ------------------------------------------------------------
+    // 読み込み
+    // ------------------------------------------------------------
+
+    async getItems() { return this.db.getAll('purchaseItems'); }
+    async getOrders() { return this.db.getAll('purchaseOrders'); }
+
+    /**
+     * 購入品ごとの発注履歴（新しい順）
+     * @returns {Promise<Array<{order, line, unitPriceJPY}>>}
+     */
+    async historyOf(itemId) {
+        const orders = await this.getOrders();
+        const rows = [];
+        for (const o of orders) {
+            for (const l of o.lines || []) {
+                if (l.itemId === itemId) rows.push({ order: o, line: l, unitPriceJPY: PurchaseManager.unitPriceJPY(o, l) });
+            }
+        }
+        rows.sort((a, b) => String(b.order.orderDate).localeCompare(String(a.order.orderDate)) ||
+            (b.order.createdAt || 0) - (a.order.createdAt || 0));
+        return rows;
+    }
+
+    /** 購入品の一覧に出す要約（最終発注・最安単価・回数） */
+    static summarize(items, orders) {
+        const byItem = new Map(items.map(i => [i.id, { item: i, count: 0, last: null, cheapest: null }]));
+        for (const o of orders) {
+            if (o.status === PURCHASE_STATUS.CANCELED) continue;
+            for (const l of o.lines || []) {
+                const s = byItem.get(l.itemId);
+                if (!s) continue;
+                s.count++;
+                if (!s.last || String(o.orderDate) > String(s.last.order.orderDate)) s.last = { order: o, line: l };
+                const jpy = PurchaseManager.unitPriceJPY(o, l);
+                if (jpy != null && (!s.cheapest || jpy < s.cheapest.jpy)) s.cheapest = { order: o, line: l, jpy };
+            }
+        }
+        return [...byItem.values()];
+    }
+
+    /** 部品番号から、その部品のために最後に発注した明細を探す（発注推奨から開くとき） */
+    static lastLineForPart(orders, partCode) {
+        let best = null;
+        for (const o of orders) {
+            if (o.status === PURCHASE_STATUS.CANCELED) continue;
+            for (const l of o.lines || []) {
+                if (l.partCode !== partCode) continue;
+                if (!best || String(o.orderDate) > String(best.order.orderDate)) best = { order: o, line: l };
+            }
+        }
+        return best;
+    }
+
+    /** 部品ごとの発注残（未到着の明細の 数量 × 部品換算） */
+    static pendingByPart(orders) {
+        const map = new Map();
+        for (const o of orders) {
+            if (o.status !== PURCHASE_STATUS.ORDERED) continue;
+            for (const l of o.lines || []) {
+                if (!l.partCode) continue;
+                const q = PurchaseManager.num(l.qty) * (PurchaseManager.num(l.yield) || 1);
+                map.set(l.partCode, (map.get(l.partCode) || 0) + q);
+            }
+        }
+        return map;
+    }
+
+    /** 購入先の候補（仕入先マスタ＋過去の注文） */
+    static vendorNames(suppliers, orders) {
+        const set = new Set();
+        for (const s of suppliers) if (s.supplierName) set.add(s.supplierName);
+        for (const o of orders) if (o.vendorName) set.add(o.vendorName);
+        return [...set].sort((a, b) => a.localeCompare(b, 'ja'));
+    }
+
+    // ------------------------------------------------------------
+    // 保存
+    // ------------------------------------------------------------
+
+    /**
+     * 注文を保存する（新しい購入品があれば一緒に作る）
+     * @param {object} order - 注文（lines の itemId が空で itemName があれば、購入品を新しく作る）
+     * @param {Array<object>} items - いまの購入品の一覧
+     * @param {string} userName
+     * @returns {Promise<object>} 保存した注文
+     */
+    async saveOrder(order, items, userName = '') {
+        const now = Date.now();
+        const ops = [];
+        const byName = new Map(items.map(i => [PurchaseManager.nameKey(i.name), i]));
+        const lines = [];
+        for (const l of order.lines || []) {
+            const name = String(l.itemName || '').trim();
+            if (!name && !l.itemId) continue;
+            let itemId = l.itemId;
+            let kind = l.itemKind || '材料';
+            if (!itemId) {
+                // 同じ名前の購入品があればそれを使う（表記ゆれで別物を作らない）
+                const same = byName.get(PurchaseManager.nameKey(name));
+                if (same) {
+                    itemId = same.id;
+                    kind = same.kind;
+                } else {
+                    const item = {
+                        id: PurchaseManager.newId('PI'), kind, name, unit: l.unit || '',
+                        note: '', createdAt: now, createdBy: userName
+                    };
+                    ops.push({ op: 'put', store: 'purchaseItems', data: item });
+                    byName.set(PurchaseManager.nameKey(name), item);
+                    itemId = item.id;
+                }
+            }
+            lines.push({
+                lineId: l.lineId || PurchaseManager.newId('L'),
+                itemId, itemName: name, itemKind: kind,
+                description: String(l.description || '').trim(),
+                url: String(l.url || '').trim(),
+                qty: PurchaseManager.num(l.qty),
+                unit: String(l.unit || '').trim(),
+                unitPrice: l.unitPrice === '' || l.unitPrice == null ? '' : PurchaseManager.num(l.unitPrice),
+                partCode: String(l.partCode || '').trim(),
+                yield: PurchaseManager.num(l.yield) || 1,
+                drawingRev: l.drawingRev || '',
+                stockAdded: !!l.stockAdded
+            });
+        }
+        const data = {
+            ...order,
+            id: order.id || PurchaseManager.newId('PO'),
+            lines,
+            status: order.status || PURCHASE_STATUS.ORDERED,
+            currency: order.currency || 'JPY',
+            createdAt: order.createdAt || now,
+            createdBy: order.createdBy || userName,
+            updatedAt: now,
+            updatedBy: userName
+        };
+        // 為替レートは、逆算できるときは逆算した値を残す（一覧で毎回計算しなくて済むように）
+        if (data.currency !== 'JPY') data.fxRate = PurchaseManager.rateOf(data) || '';
+        else data.fxRate = 1;
+        ops.push({ op: 'put', store: 'purchaseOrders', data });
+        await this.db.batch(ops);
+        return data;
+    }
+
+    /**
+     * 到着にする：明細の対象部品の在庫に 数量 × 部品換算 を足す
+     * @param {string} orderId
+     * @param {string} arrivedDate - YYYY-MM-DD
+     * @param {object} qtyByLine - { lineId: 実際に届いた数 }（省略時は注文数）
+     * @returns {Promise<{added: Array<{partCode, amount}>, skipped: Array<string>}>}
+     */
+    async markArrived(orderId, arrivedDate, qtyByLine = {}, userName = '') {
+        const order = await this.db.get('purchaseOrders', orderId);
+        if (!order) throw new Error('注文が見つかりません');
+        const [parts, inventory] = await Promise.all([this.db.getAll('parts'), this.db.getAll('inventory')]);
+        const partSet = new Set(parts.map(p => p.partCode));
+        const stock = new Map(inventory.map(i => [i.partCode, PurchaseManager.num(i.currentStock)]));
+        const ops = [];
+        const added = [];
+        const skipped = [];
+        const now = Date.now();
+        const lines = (order.lines || []).map(l => {
+            const line = { ...l };
+            const got = qtyByLine[l.lineId] !== undefined ? PurchaseManager.num(qtyByLine[l.lineId]) : PurchaseManager.num(l.qty);
+            line.receivedQty = got;
+            if (line.stockAdded) return line;
+            if (!line.partCode || !partSet.has(line.partCode)) {
+                if (got > 0) skipped.push(line.itemName || line.description || '(名前なし)');
+                return line;
+            }
+            const amount = got * (PurchaseManager.num(line.yield) || 1);
+            if (amount > 0) {
+                const prev = stock.get(line.partCode) || 0;
+                const next = prev + amount;
+                stock.set(line.partCode, next);
+                ops.push({ op: 'put', store: 'inventory', data: { partCode: line.partCode, currentStock: next, updatedAt: now } });
+                const h = new StockHistory(line.partCode, '入荷', amount, prev, next,
+                    `発注の到着: ${order.vendorName || ''} ${line.itemName || ''}`.trim(), '').toObject();
+                h.createdBy = userName || 'システム';
+                ops.push({ op: 'add', store: 'stockHistory', data: h });
+                added.push({ partCode: line.partCode, amount });
+            }
+            line.stockAdded = true;
+            return line;
+        });
+        ops.push({
+            op: 'put', store: 'purchaseOrders',
+            data: { ...order, lines, status: PURCHASE_STATUS.ARRIVED, arrivedDate, updatedAt: now, updatedBy: userName }
+        });
+        await this.db.batch(ops);
+        return { added, skipped };
+    }
+
+    async setStatus(orderId, status, userName = '') {
+        const order = await this.db.get('purchaseOrders', orderId);
+        if (!order) throw new Error('注文が見つかりません');
+        await this.db.put('purchaseOrders', { ...order, status, updatedAt: Date.now(), updatedBy: userName });
+    }
+
+    async deleteOrder(orderId) {
+        await this.db.delete('purchaseOrders', orderId);
+    }
+
+    /**
+     * 添付ファイルを SharePoint に保存し、注文の添付一覧に加える形で返す
+     * @returns {Promise<Array<object>>} 添付の記録
+     */
+    async uploadAttachments(orderId, files, userName = '') {
+        const out = [];
+        for (const f of files) {
+            const safe = String(f.name || 'file').replace(/[\\/:*?"<>|#%]/g, '_');
+            const r = await this.db.uploadFile(`attachments/${orderId}/${safe}`, f);
+            out.push({ id: r.id, name: r.name, webUrl: r.webUrl, size: r.size, uploadedAt: Date.now(), uploadedBy: userName });
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------
+    // 「この内容で発注」：前回の注文から新しい注文の下書きを作る
+    // ------------------------------------------------------------
+
+    /**
+     * @param {object} order - もとの注文
+     * @param {Array<string>} [lineIds] - 引き継ぐ明細（省略時はすべて）
+     */
+    static draftFrom(order, lineIds = null) {
+        const lines = (order.lines || [])
+            .filter(l => !lineIds || lineIds.includes(l.lineId))
+            .map(l => ({
+                itemId: l.itemId, itemName: l.itemName, itemKind: l.itemKind,
+                description: l.description, url: l.url, qty: l.qty, unit: l.unit,
+                unitPrice: l.unitPrice, partCode: l.partCode, yield: l.yield, drawingRev: l.drawingRev
+            }));
+        return {
+            orderDate: PurchaseManager.today(),
+            vendorName: order.vendorName, vendorCode: order.vendorCode, method: order.method,
+            currency: order.currency || 'JPY',
+            // 為替は前回の値を初期値に（支払額は新しく入れてもらう）
+            fxRate: order.currency && order.currency !== 'JPY' ? (PurchaseManager.rateOf(order) || '') : 1,
+            memo: order.memo || '',
+            // 前回の添付（送った図面など）も引き継ぐ。ファイルはコピーせず、同じものを指す
+            attachments: (order.attachments || []).map(a => ({ ...a, fromOrderId: order.id })),
+            lines,
+            copiedFrom: order.id
+        };
+    }
+
+    // ------------------------------------------------------------
+    // 以前の発注記録（orderRecords）からの引き継ぎ（1回だけ）
+    // ------------------------------------------------------------
+
+    async migrateOldRecords(userName = '') {
+        const flag = await this.db.get('appSettings', 'purchaseMigratedV1');
+        if (flag?.value) return 0;
+        const [old, items, parts] = await Promise.all([
+            this.db.getAll('orderRecords'), this.getItems(), this.db.getAll('parts')
+        ]);
+        const ops = [];
+        const now = Date.now();
+        const partByCode = new Map(parts.map(p => [p.partCode, p]));
+        const byName = new Map(items.map(i => [PurchaseManager.nameKey(i.name), i]));
+        const methodMap = { 'メール外注': 'メール', '通販': '通販', '電話・FAX': 'FAX' };
+        for (const r of old) {
+            const part = partByCode.get(r.partCode);
+            const matLabel = part && typeof getMaterialLabel === 'function' ? getMaterialLabel(part) : '';
+            const name = matLabel || [r.partCode, r.partName].filter(Boolean).join(' ');
+            if (!name) continue;
+            let item = byName.get(PurchaseManager.nameKey(name));
+            if (!item) {
+                item = {
+                    id: PurchaseManager.newId('PI'), kind: matLabel ? '材料' : '市販品', name,
+                    unit: part?.materialUnit || '個', note: '以前の発注記録から作成', createdAt: now, createdBy: userName
+                };
+                byName.set(PurchaseManager.nameKey(name), item);
+                ops.push({ op: 'put', store: 'purchaseItems', data: item });
+            }
+            const delivered = r.status === 'delivered';
+            const d = r.deliveredAt ? new Date(r.deliveredAt) : null;
+            ops.push({
+                op: 'put', store: 'purchaseOrders', data: {
+                    id: `PO_OLD_${r.id}`,
+                    orderDate: r.orderDate || '', orderedBy: '', vendorName: r.supplier || '', vendorCode: r.supplierCode || '',
+                    method: methodMap[r.orderMethod] || (r.orderMethod ? 'その他' : ''),
+                    status: delivered ? PURCHASE_STATUS.ARRIVED : PURCHASE_STATUS.ORDERED,
+                    vendorOrderNo: '', currency: 'JPY', fxRate: 1, paidForeign: '', paidJPY: '', shipping: '',
+                    expectedDate: r.expectedDeliveryDate || '',
+                    arrivedDate: d ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` : '',
+                    memo: r.memo || '', attachments: [],
+                    lines: [{
+                        lineId: PurchaseManager.newId('L'), itemId: item.id, itemName: item.name, itemKind: item.kind,
+                        description: r.partName || '', url: r.orderLink || '', qty: PurchaseManager.num(r.orderQuantity),
+                        unit: item.unit || '個', unitPrice: '', partCode: r.partCode || '',
+                        yield: PurchaseManager.num(part?.materialYield) || 1, drawingRev: '',
+                        // 以前の仕組みは到着で在庫を足していないが、すでに手で調整済みのはずなので二重に足さない
+                        stockAdded: delivered
+                    }],
+                    createdAt: r.createdAt || now, createdBy: '以前の発注記録', updatedAt: now, updatedBy: userName,
+                    migratedFrom: r.id
+                }
+            });
+        }
+        ops.push({ op: 'put', store: 'appSettings', data: { key: 'purchaseMigratedV1', value: true, at: now, count: old.length } });
+        await this.db.batch(ops);
+        return old.length;
+    }
+
+    // ------------------------------------------------------------
+    // 仕入先マスタを構成表（部品マスタの仕入先）に合わせる
+    // ------------------------------------------------------------
+
+    /** 部品マスタにあって仕入先マスタに無い仕入先を登録する。登録した件数を返す */
+    async importSuppliersFromParts() {
+        const [parts, suppliers] = await Promise.all([this.db.getAll('parts'), this.db.getAll('suppliers')]);
+        const have = new Set(suppliers.map(s => s.supplierCode));
+        const haveName = new Set(suppliers.map(s => PurchaseManager.nameKey(s.supplierName)));
+        const add = new Map();
+        for (const p of parts) {
+            const name = String(p.supplier || '').trim();
+            const code = String(p.supplierCode || '').trim();
+            if (!name && !code) continue;
+            const key = code || `NAME_${PurchaseManager.nameKey(name)}`;
+            if (have.has(key) || add.has(key)) continue;
+            if (!code && haveName.has(PurchaseManager.nameKey(name))) continue;
+            add.set(key, new Supplier({ supplierCode: key, supplierName: name || code, notes: '構成表から登録' }).toObject());
+        }
+        if (add.size) await this.db.batch([...add.values()].map(data => ({ op: 'put', store: 'suppliers', data })));
+        return add.size;
+    }
+}

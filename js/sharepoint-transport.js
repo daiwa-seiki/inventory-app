@@ -353,6 +353,26 @@ class SharePointTransport {
         throw SharePointTransport._err(`不明な操作: ${op.op}`, 'Error');
     }
 
+    /**
+     * ファイルを SharePoint のデータ用フォルダの下に保存する（発注の添付：図面・見積書など）
+     * @param {string} relPath - データ用フォルダからの相対パス（例: attachments/PO_xxx/図面.pdf）
+     * @param {Blob} blob
+     * @returns {Promise<{id, name, webUrl, size}>}
+     */
+    async uploadFile(relPath, blob) {
+        const path = relPath.split('/').map(encodeURIComponent).join('/');
+        // 同じ名前があれば「名前 1.pdf」のように別名で保存（上書きしない）
+        const url = `/drives/${this.driveId}/items/${this.folderId}:/${path}:/content?@microsoft.graph.conflictBehavior=rename`;
+        const res = await this._fetch(url, {
+            method: 'PUT',
+            headers: { 'Content-Type': blob.type || 'application/octet-stream' },
+            body: blob
+        });
+        if (!res.ok) throw await this._error(res, relPath);
+        const item = await res.json();
+        return { id: item.id, name: item.name, webUrl: item.webUrl, size: item.size };
+    }
+
     /** 版の確認（他の人の更新の検知用） */
     async ping() {
         const map = await this._list(true);

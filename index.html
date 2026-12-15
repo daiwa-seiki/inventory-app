@@ -360,38 +360,6 @@
         </div>
     </div>
 
-    <!-- 発注記録モーダル -->
-    <div id="order-modal" class="modal-overlay">
-        <div class="modal">
-            <div class="modal-header">
-                <h2 class="modal-title">📦 発注記録</h2>
-                <button class="modal-close">&times;</button>
-            </div>
-            <!-- 部品情報（自動表示） -->
-            <div id="order-part-info" style="background: var(--surface, #f8f9fa); border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 12px; font-size: 0.9rem; color: #333;"></div>
-            <!-- リンクエリア（URLはクリッカブル、パスはコピーボタン） -->
-            <div id="order-link-area" style="margin-bottom: 12px;"></div>
-            <input type="hidden" id="order-part-id" />
-            <div class="form-group">
-                <label class="form-label">発注数（必須）</label>
-                <input type="number" id="order-quantity" class="form-input" min="1" placeholder="例: 100" />
-            </div>
-            <div class="form-group">
-                <label class="form-label">発注日（必須）</label>
-                <input type="date" id="order-date" class="form-input" />
-            </div>
-            <div class="form-group">
-                <label class="form-label">希望納期</label>
-                <input type="date" id="order-expected-delivery" class="form-input" />
-            </div>
-            <div class="form-group">
-                <label class="form-label">メモ</label>
-                <textarea id="order-memo" class="form-textarea" rows="6" placeholder="発注に関するメモ（テンプレートがある場合は自動入力されます）"></textarea>
-            </div>
-            <button id="save-order-btn" class="btn btn-primary">発注記録を保存</button>
-        </div>
-    </div>
-
     <!-- 製品出荷予定 追加/編集モーダル -->
     <div id="shipment-modal" class="modal-overlay">
         <div class="modal">
@@ -489,7 +457,9 @@
     <script src="js/excel-manager.js"></script>
     <script src="js/search-manager.js"></script>
     <script src="js/order-manager.js"></script>
+    <script src="js/purchase-manager.js"></script>
     <script src="js/ui-manager.js"></script>
+    <script src="js/purchase-ui.js"></script>
     <script src="js/app.js"></script>
 
     <!-- Service Worker登録 -->

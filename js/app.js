@@ -39,11 +39,6 @@ async function initApp() {
             }
         });
 
-        // 発注記録モーダルのイベントリスナー
-        document.getElementById('save-order-btn')?.addEventListener('click', async () => {
-            await uiManager.saveOrder();
-        });
-
         // 出荷予定モーダルのイベントリスナー
         document.getElementById('save-shipment-btn')?.addEventListener('click', async () => {
             await uiManager.saveShipment();
