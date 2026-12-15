@@ -368,6 +368,10 @@
                 <button class="modal-close">&times;</button>
             </div>
             <div class="form-group">
+                <label class="form-label">納品先（必須）</label>
+                <select id="shipment-customer" class="form-input"></select>
+            </div>
+            <div class="form-group">
                 <label class="form-label">発注番号</label>
                 <input type="text" id="shipment-order-no" class="form-input" placeholder="例: 7489926-001" />
             </div>
@@ -378,7 +382,7 @@
             <div class="form-group">
                 <label class="form-label">製品名（必須）</label>
                 <div style="position: relative;">
-                    <input type="text" id="shipment-product-name" class="form-input" placeholder="例: 製品A"
+                    <input type="text" id="shipment-product-name" class="form-input" placeholder="一部だけ・ひらがなでも候補が出ます"
                         autocomplete="off" />
                     <div id="shipment-product-suggestions" class="autocomplete-dropdown" style="display: none;"></div>
                 </div>
@@ -455,6 +459,7 @@
     <script src="js/inventory-logic.js"></script>
     <script src="js/cost-calculator.js"></script>
     <script src="js/excel-manager.js"></script>
+    <script src="js/fuzzy-match.js"></script>
     <script src="js/search-manager.js"></script>
     <script src="js/order-manager.js"></script>
     <script src="js/purchase-manager.js"></script>

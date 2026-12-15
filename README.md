@@ -17,6 +17,8 @@
   - Excel受注台帳からの初期取込
   - 売上明細表（CSV）を出荷履歴として取込 → 発注番号が一致する出荷予定の残数を自動で減算
   - EDI反映履歴（何がどう変わったか）の確認
+  - 製品出荷予定は納品先（取引先）ごとのタブで表示。取引先名は画面の「⚙ 納品先の設定」で登録し、SharePoint 側の設定データに保存する（EDI取込の取引先 ＋ FAX・手入力の取引先）
+  - 手入力の追加では、製品名をあいまい検索で予測入力できる（一部だけ・ひらがな・記号なしでも候補が出る）
 
 ## データの置き場所
 
@@ -70,5 +72,6 @@
 | `js/order-manager.js` | 受注管理（EDI・受注台帳・出荷の反映） |
 | `js/excel-manager.js` | Excel / CSV の取込・出力 |
 | `js/ui-manager.js`, `js/search-manager.js` | 画面表示・検索 |
+| `js/fuzzy-match.js` | あいまい検索（表記ゆれを吸収して候補を並べる） |
 | `js/inventory-logic.js`, `js/cost-calculator.js`, `js/models.js` | 在庫計算・原価計算・データの形 |
 | `js/vendor/` | Microsoft のログイン用ライブラリ（MSAL） |
