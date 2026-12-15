@@ -25,6 +25,13 @@
     const c = s === PURCHASE_STATUS.ARRIVED ? 'var(--success)' : s === PURCHASE_STATUS.CANCELED ? 'var(--text-muted)' : 'var(--accent)';
     return `<span class="po-badge" style="border-color:${c};color:${c};">${esc(s || PURCHASE_STATUS.ORDERED)}</span>`;
   };
+  // URL をワンクリックで開くリンク（http/https のときだけ）
+  const isUrl = (u) => /^https?:\/\//i.test(String(u || '').trim());
+  const urlLink = (u, label = '🔗 開く') => isUrl(u)
+    ? `<a href="${esc(String(u).trim())}" target="_blank" rel="noopener noreferrer" class="po-file po-url" onclick="event.stopPropagation()" title="${esc(u)}">${label}</a>`
+    : '';
+  const lineUrls = (o) => (o.lines || []).filter(l => isUrl(l.url))
+    .map(l => urlLink(l.url, `🔗 ${esc((o.lines || []).length > 1 ? (l.itemName || 'リンク') : '商品ページ')}`)).join(' ');
   const linesSummary = (o) => {
     const ls = o.lines || [];
     if (!ls.length) return '-';
@@ -78,7 +85,7 @@
                 <tr>
                   <td>${esc(o.orderDate || '-')}</td>
                   <td>${esc(o.vendorName || '-')}${o.method ? `<div class="po-muted">${esc(o.method)}</div>` : ''}</td>
-                  <td>${linesSummary(o)}</td>
+                  <td>${linesSummary(o)}${lineUrls(o) ? `<div>${lineUrls(o)}</div>` : ''}</td>
                   <td>${esc(o.orderedBy || '-')}</td>
                   <td${o.expectedDate && o.expectedDate < today ? ' class="text-danger"' : ''}>${esc(o.expectedDate || '-')}</td>
                   <td>${attachLinks(o.attachments) || '-'}</td>
@@ -127,7 +134,7 @@
                   <td>${esc(o.orderDate || '-')}</td>
                   <td>${statusBadge(o.status)}</td>
                   <td>${esc(o.vendorName || '-')}${o.vendorOrderNo ? `<div class="po-muted">No. ${esc(o.vendorOrderNo)}</div>` : ''}</td>
-                  <td>${linesSummary(o)}</td>
+                  <td>${linesSummary(o)}${lineUrls(o) ? `<div>${lineUrls(o)}</div>` : ''}</td>
                   <td>${jpy != null ? yen(jpy) : '-'}${o.currency && o.currency !== 'JPY' && total > 0 ? `<div class="po-muted">${money(total, o.currency)}</div>` : ''}</td>
                   <td>${d != null ? `${d}日` : '-'}</td>
                   <td>${attachLinks(o.attachments) || '-'}</td>
@@ -181,7 +188,7 @@
                 return `
                 <tr class="po-click" onclick="uiManager.openPurchaseItemModal('${esc(r.item.id)}')">
                   <td><span class="po-kind">${esc(r.item.kind)}</span></td>
-                  <td>${esc(r.item.name)}</td>
+                  <td>${esc(r.item.name)}${r.last && isUrl(r.last.line.url) ? `<div>${urlLink(r.last.line.url, '🔗 前回の商品ページ')}</div>` : ''}</td>
                   <td>${r.count}</td>
                   <td>${r.last ? `${esc(r.last.order.orderDate)}<div class="po-muted">${esc(r.last.order.vendorName || '')}</div>` : '-'}</td>
                   <td>${lastJpy != null ? `${yen(lastJpy)} / ${esc(r.last.line.unit || '個')}` : '-'}</td>
@@ -235,7 +242,7 @@
                     <td>${esc(o.orderDate || '-')}</td>
                     <td>${statusBadge(o.status)}</td>
                     <td>${esc(o.vendorName || '-')}</td>
-                    <td>${esc(l.description || '-')}${l.url ? `<div><a href="${esc(l.url)}" target="_blank" rel="noopener" class="po-file">🔗 リンク</a></div>` : ''}${l.drawingRev ? `<div class="po-muted">図面 ${esc(l.drawingRev)} 版</div>` : ''}</td>
+                    <td>${esc(l.description || '-')}${isUrl(l.url) ? `<div>${urlLink(l.url, '🔗 商品ページを開く')}</div>` : ''}${l.drawingRev ? `<div class="po-muted">図面 ${esc(l.drawingRev)} 版</div>` : ''}</td>
                     <td>${num(l.qty).toLocaleString('ja-JP')} ${esc(l.unit || '')}</td>
                     <td>${money(l.unitPrice, o.currency)}</td>
                     <td>${r.unitPriceJPY != null ? `${best ? '★ ' : ''}${yen(r.unitPriceJPY)}` : '-'}</td>
@@ -448,7 +455,7 @@
             <label>単価（税抜）<input type="number" step="any" class="form-input" data-f="unitPrice" value="${esc(l.unitPrice ?? '')}" /></label>
             <div class="po-jpy-cell"><span class="po-jpy" data-jpy></span><button class="btn btn-sm btn-danger po-remove" title="この品目を消す">×</button></div>
             <label>注文時の表記・品番<input type="text" class="form-input" data-f="description" value="${esc(l.description || '')}" placeholder="相手に伝えた名前・規格・商品コード" /></label>
-            <label class="po-span2">URL<input type="url" class="form-input" data-f="url" value="${esc(l.url || '')}" placeholder="通販の商品ページなど" /></label>
+            <label class="po-span2">URL<span class="po-url-row"><input type="url" class="form-input" data-f="url" value="${esc(l.url || '')}" placeholder="通販の商品ページなど" /><button type="button" class="btn btn-sm btn-secondary po-open-url" title="このURLを新しいタブで開く"${isUrl(l.url) ? '' : ' disabled'}>開く ↗</button></span></label>
             <label>在庫に足す部品<input type="text" class="form-input" data-f="partCode" list="po-parts" value="${esc(l.partCode || '')}" placeholder="部品番号" /></label>
             <label>部品換算<input type="number" step="any" class="form-input" data-f="yield" value="${esc(l.yield ?? 1)}" title="1単位で部品何個分か（材料の取れ数）" /></label>
             <label>図面の版（改訂日）<input type="date" class="form-input" data-f="drawingRev" value="${esc(l.drawingRev || '')}" /></label>
@@ -486,6 +493,14 @@
             recalc();
           };
           row.querySelectorAll('input,select').forEach(el => el.addEventListener('input', recalc));
+          // URL の「開く」ボタン（URL が入っているときだけ押せる）
+          const urlInput = row.querySelector('[data-f="url"]');
+          const openBtn = row.querySelector('.po-open-url');
+          urlInput.addEventListener('input', () => { openBtn.disabled = !isUrl(urlInput.value); });
+          openBtn.onclick = (e) => {
+            e.preventDefault();
+            if (isUrl(urlInput.value)) window.open(urlInput.value.trim(), '_blank', 'noopener,noreferrer');
+          };
         });
       };
 
