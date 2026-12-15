@@ -55,7 +55,7 @@
 <script src="js/sharepoint-transport.js"></script>
 <script>
 const LABELS = { products:'製品', parts:'部品', inventory:'在庫', stockHistory:'入出庫履歴',
-                 shipmentSchedules:'出荷予定', shipmentHistory:'出荷履歴', orderRecords:'発注記録', suppliers:'仕入先',
+                 shipmentSchedules:'出荷予定', shipmentHistory:'出荷履歴', orderRecords:'発注記録（旧）', purchaseItems:'購入品', purchaseOrders:'注文（発注記録）', suppliers:'仕入先',
                  ediLog:'EDI反映履歴', appSettings:'設定' };
 const esc = (t) => String(t ?? '').replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
 let isSharePoint = false;

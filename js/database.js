@@ -24,6 +24,9 @@ const DB_STORE_DEFS = {
     shipmentHistory:   { keyPath: 'id',           indexes: { productCode: 'productCode', shipmentDate: 'shipmentDate', importedAt: 'importedAt', orderNo: 'orderNo' } },
     orderRecords:      { keyPath: 'id',           indexes: { partCode: 'partCode', status: 'status', orderDate: 'orderDate' } },
     suppliers:         { keyPath: 'supplierCode', indexes: { supplierName: 'supplierName' } },
+    // 発注記録（購入品・注文）。注文の明細は注文の中に持つ（1回の保存で注文全体が揃うように）
+    purchaseItems:     { keyPath: 'id',           indexes: { name: 'name', kind: 'kind' } },
+    purchaseOrders:    { keyPath: 'id',           indexes: { orderDate: 'orderDate', status: 'status', vendorName: 'vendorName' } },
     ediLog:            { keyPath: 'id',           indexes: { orderNo: 'orderNo', importedAt: 'importedAt' } },
     appSettings:       { keyPath: 'key',          indexes: {} }
 };
@@ -123,6 +126,20 @@ class Database {
         this._lastCheck = Date.now();
         this.db = this;
         return this;
+    }
+
+    /** ファイルを保存できるか（SharePoint のときだけ） */
+    get canUploadFiles() { return typeof this._transport?.uploadFile === 'function'; }
+
+    /**
+     * ファイルを保存する（発注の添付）
+     * @returns {Promise<{id, name, webUrl, size}>}
+     */
+    async uploadFile(relPath, blob) {
+        if (!this.canUploadFiles) {
+            throw new Error('ファイルの添付は SharePoint 保存のときだけ使えます（サーバーPC保存では使えません）。');
+        }
+        return this._transport.uploadFile(relPath, blob);
     }
 
     /** 保存先の表示名（'SharePoint' / 'サーバーPC'） */

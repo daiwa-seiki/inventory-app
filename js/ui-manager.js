@@ -1182,6 +1182,7 @@ class UIManager {
         ${mkBtn('subtab-order-recommend', '📋 発注推奨', this._orderSubTab === 'recommend')}
         ${mkBtn('subtab-order-pending', '📋 発注残', this._orderSubTab === 'pending')}
         ${mkBtn('subtab-order-history', '📦 発注履歴', this._orderSubTab === 'history')}
+        ${mkBtn('subtab-order-items', '🗂 購入品', this._orderSubTab === 'items')}
       </div>
       <div id="order-subtab-content"></div>
     `;
@@ -1198,13 +1199,22 @@ class UIManager {
       this._orderSubTab = 'history';
       this.loadOrder();
     });
+    document.getElementById('subtab-order-items')?.addEventListener('click', () => {
+      this._orderSubTab = 'items';
+      this.loadOrder();
+    });
+
+    // 以前の発注記録（orderRecords）を新しい発注記録へ（1回だけ）
+    await this.ensurePurchaseMigration();
 
     if (this._orderSubTab === 'recommend') {
       await this.loadOrderRecommendations();
     } else if (this._orderSubTab === 'pending') {
-      await this.loadOrderPending();
+      await this.loadPurchasePending();
+    } else if (this._orderSubTab === 'items') {
+      await this.loadPurchaseItems();
     } else {
-      await this.loadOrderHistory();
+      await this.loadPurchaseHistory();
     }
   }
 
@@ -1217,20 +1227,15 @@ class UIManager {
       this.db.getAll('parts'),
       this.db.getAll('inventory'),
       this.db.getAll('shipmentSchedules'),
-      this.db.getAll('orderRecords'),
+      this.db.getAll('purchaseOrders'),
       this.db.getAll('suppliers')
     ]);
 
     const inventoryMap = new Map(allInventory.map(i => [i.partCode, i.currentStock]));
     const supplierMap  = new Map(suppliers.map(s => [s.supplierCode, s]));
 
-    const pendingOrderMap = new Map();
-    for (const order of allOrders) {
-      if (order.status === 'pending') {
-        pendingOrderMap.set(order.partCode,
-          (pendingOrderMap.get(order.partCode) || 0) + order.orderQuantity);
-      }
-    }
+    // 発注残 = まだ届いていない注文の明細（対象部品ごとに 数量 × 部品換算）
+    const pendingOrderMap = PurchaseManager.pendingByPart(allOrders);
 
     const shipmentByProduct = new Map();
     // 必要数に入れるのは今日以降の出荷予定だけ（取消・完了・出荷日が過ぎたものは除く）
@@ -1253,6 +1258,7 @@ class UIManager {
           partName: part.partName,
           supplierCode: part.supplierCode || '',
           supplier: supplierMap.get(part.supplierCode) || null,
+          supplierName: part.supplier || '',
           orderMethod: part.orderMethod || '',
           orderLink: part.orderLink || '',
           orderTemplate: part.orderTemplate || '',
@@ -1390,16 +1396,12 @@ class UIManager {
       const companyName = await this._getCompanyName();
       if (companyName === null) return;
       this._openPrintOrder(item, supplier, orderQty, today, companyName);
-    } else {
-      await this.showOrderModal(item.partId);
-      return;
     }
 
     if (!actionSuccess) return;
 
-    if (confirm(`発注数 ${orderQty.toLocaleString('ja-JP')} 個を発注履歴に記録しますか？`)) {
-      await this._recordOrder(item, supplier, orderQty, orderMethod, today);
-    }
+    // 発注の記録を開く（前回その部品で頼んだ内容があれば、それを引き継ぐ）
+    await this.openPurchaseOrderFromRecommendation({ ...item, supplier }, orderQty);
   }
 
   async _openMailOrder(item, supplier, orderQty, today) {
@@ -1501,25 +1503,6 @@ class UIManager {
       .replace(/{材料メモ}/g,  item.materialMemo || '');
   }
 
-  async _recordOrder(item, supplier, orderQty, orderMethod, today) {
-    const record = new OrderRecord({
-      partCode: item.partCode,
-      partName: item.partName,
-      productCode: '',
-      supplier: supplier?.supplierName || item.supplierCode || '',
-      supplierCode: item.supplierCode || '',
-      orderMethod,
-      orderLink: item.orderLink || '',
-      orderQuantity: orderQty,
-      orderDate: today,
-      expectedDeliveryDate: '',
-      memo: ''
-    });
-    await this.db.add('orderRecords', record.toObject());
-    this.showAlert('発注履歴に記録しました', 'success');
-    await this.loadOrderRecommendations();
-  }
-
   // 仕入先マスタ画面
   async loadSuppliers() {
     const suppliers = await this.db.getAll('suppliers');
@@ -1527,7 +1510,10 @@ class UIManager {
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--spacing-md);">
           <h3 class="card-title">仕入先マスタ</h3>
-          <button id="add-supplier-btn" class="btn btn-primary">+ 仕入先追加</button>
+          <div style="display:flex;gap:8px;">
+            <button id="import-suppliers-from-parts-btn" class="btn btn-secondary" title="部品マスタ（構成表）にある仕入先のうち、まだ登録されていないものを追加します">構成表の仕入先を取り込む</button>
+            <button id="add-supplier-btn" class="btn btn-primary">+ 仕入先追加</button>
+          </div>
         </div>
         ${suppliers.length > 0 ? `
           <div class="table-container">
@@ -1559,6 +1545,16 @@ class UIManager {
       </div>
     `;
     document.getElementById('add-supplier-btn')?.addEventListener('click', () => this.showAddSupplierModal());
+    document.getElementById('import-suppliers-from-parts-btn')?.addEventListener('click', async () => {
+      if (!confirm('部品マスタ（構成表）にある仕入先のうち、まだ仕入先マスタに無いものを登録します。よろしいですか？')) return;
+      try {
+        const n = await new PurchaseManager(this.db).importSuppliersFromParts();
+        this.showAlert(n > 0 ? `仕入先を ${n}件 登録しました` : '新しく登録する仕入先はありませんでした');
+        await this.loadSuppliers();
+      } catch (e) {
+        this.showAlert('取り込みに失敗しました: ' + e.message, 'error');
+      }
+    });
   }
 
   showAddSupplierModal() {
@@ -1626,214 +1622,16 @@ class UIManager {
     await this.loadSuppliers();
   }
 
-  // 発注残サブ画面
-  async loadOrderPending() {
-    const container = document.getElementById('order-subtab-content');
-    const allOrders = await this.db.getAll('orderRecords');
-    const pending = allOrders
-      .filter(o => o.status === 'pending')
-      .sort((a, b) => new Date(a.orderDate) - new Date(b.orderDate));
-
-    container.innerHTML = `
-      <div class="table-container">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>発注日</th>
-              <th>部品番号</th>
-              <th>部品名</th>
-              <th>発注数</th>
-              <th>希望納期</th>
-              <th>発注方法</th>
-              <th>仕入先</th>
-              <th>メモ</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${pending.map(o => `
-              <tr>
-                <td>${o.orderDate}</td>
-                <td>${o.partCode}</td>
-                <td>${o.partName}</td>
-                <td>${o.orderQuantity.toLocaleString('ja-JP')}</td>
-                <td>${o.expectedDeliveryDate || '-'}</td>
-                <td>${o.orderMethod || '-'}</td>
-                <td>${o.supplier || '-'}</td>
-                <td style="max-width:200px; white-space: pre-wrap; font-size: 0.8rem;">${o.memo || '-'}</td>
-                <td>
-                  <button class="btn btn-sm btn-primary" onclick="uiManager.markAsDelivered('${o.id}')">✓ 納品済み</button>
-                  <button class="btn btn-sm btn-danger" onclick="uiManager.deleteOrderRecord('${o.id}')">削除</button>
-                </td>
-              </tr>
-            `).join('')}
-            ${pending.length === 0 ? '<tr><td colspan="9" style="text-align:center; color:#888;">発注残はありません</td></tr>' : ''}
-          </tbody>
-        </table>
-      </div>
-    `;
-  }
-
-  // 発注履歴サブ画面
-  async loadOrderHistory() {
-    const container = document.getElementById('order-subtab-content');
-    const allOrders = await this.db.getAll('orderRecords');
-    const history = allOrders
-      .filter(o => o.status === 'delivered')
-      .sort((a, b) => new Date(b.deliveredAt) - new Date(a.deliveredAt));
-
-    container.innerHTML = `
-      <div class="table-container">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>発注日</th>
-              <th>納品日</th>
-              <th>部品番号</th>
-              <th>部品名</th>
-              <th>発注数</th>
-              <th>発注方法</th>
-              <th>仕入先</th>
-              <th>メモ</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${history.map(o => `
-              <tr>
-                <td>${o.orderDate}</td>
-                <td>${o.deliveredAt ? ModelUtils.formatDateTime(o.deliveredAt).slice(0, 10) : '-'}</td>
-                <td>${o.partCode}</td>
-                <td>${o.partName}</td>
-                <td>${o.orderQuantity.toLocaleString('ja-JP')}</td>
-                <td>${o.orderMethod || '-'}</td>
-                <td>${o.supplier || '-'}</td>
-                <td style="max-width:200px; white-space: pre-wrap; font-size: 0.8rem;">${o.memo || '-'}</td>
-              </tr>
-            `).join('')}
-            ${history.length === 0 ? '<tr><td colspan="8" style="text-align:center; color:#888;">発注履歴はありません</td></tr>' : ''}
-          </tbody>
-        </table>
-      </div>
-    `;
-  }
-
-  // 発注モーダルを表示
+  // 部品・在庫の一覧の「📦 発注」: 発注の記録を開く（前回その部品で頼んだ内容があれば引き継ぐ）
   async showOrderModal(partId) {
     const part = await this.db.get('parts', parseInt(partId));
     if (!part) {
       this.showAlert('部品が見つかりません', 'error');
       return;
     }
-
-    // 部品情報を表示
-    document.getElementById('order-part-info').innerHTML = `
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
-        <div><strong>部品番号:</strong> ${part.partCode || '-'}</div>
-        <div><strong>部品名:</strong> ${part.partName}</div>
-        <div><strong>仕入先:</strong> ${part.supplier || '-'}</div>
-        <div><strong>仕入先コード:</strong> ${part.supplierCode || '-'}</div>
-        <div><strong>発注方法:</strong> ${part.orderMethod || '未設定'}</div>
-      </div>
-    `;
-
-    // リンクエリア
-    const link = part.orderLink || '';
-    let linkHTML = '';
-    if (link) {
-      const isURL = /^https?:\/\//i.test(link);
-      if (isURL) {
-        linkHTML = `
-          <div style="margin-bottom: 8px;">
-            <span style="font-size: 0.85rem; color: var(--text-muted);">🔗 発注リンク:</span>
-            <a href="${link}" target="_blank" rel="noopener noreferrer"
-               style="display: inline-block; margin-left: 8px; color: var(--primary); word-break: break-all;">${link}</a>
-          </div>`;
-      } else {
-        linkHTML = `
-          <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
-            <span style="font-size: 0.85rem; color: var(--text-muted);">📁 パス:</span>
-            <code style="flex: 1; font-size: 0.8rem; background: #f0f0f0; padding: 4px 8px; border-radius: 4px; word-break: break-all;">${link}</code>
-            <button onclick="navigator.clipboard.writeText('${link.replace(/'/g, "\\'")}').then(() => uiManager.showAlert('コピーしました', 'success'))"
-              class="btn btn-sm btn-secondary">📋 コピー</button>
-          </div>`;
-      }
-    }
-    document.getElementById('order-link-area').innerHTML = linkHTML;
-
-    // フォームをリセット・初期値セット
-    document.getElementById('order-part-id').value = partId;
-    document.getElementById('order-quantity').value = '';
-    document.getElementById('order-date').value = new Date().toISOString().slice(0, 10);
-    document.getElementById('order-expected-delivery').value = '';
-    document.getElementById('order-memo').value = part.orderTemplate || '';
-
-    document.getElementById('order-modal').classList.add('active');
-  }
-
-  // 発注記録を保存
-  async saveOrder() {
-    const partId = parseInt(document.getElementById('order-part-id').value);
-    const quantity = parseFloat(document.getElementById('order-quantity').value);
-    const orderDate = document.getElementById('order-date').value;
-    const expectedDelivery = document.getElementById('order-expected-delivery').value;
-    const memo = document.getElementById('order-memo').value;
-
-    if (!quantity || quantity <= 0) {
-      this.showAlert('発注数を入力してください', 'error');
-      return;
-    }
-    if (!orderDate) {
-      this.showAlert('発注日を入力してください', 'error');
-      return;
-    }
-
-    const part = await this.db.get('parts', partId);
-    if (!part) {
-      this.showAlert('部品が見つかりません', 'error');
-      return;
-    }
-
-    const record = new OrderRecord({
-      partCode: part.partCode,
-      partName: part.partName,
-      productCode: part.productCode,
-      supplier: part.supplier,
-      supplierCode: part.supplierCode,
-      orderMethod: part.orderMethod,
-      orderLink: part.orderLink,
-      orderQuantity: quantity,
-      orderDate,
-      expectedDeliveryDate: expectedDelivery,
-      memo
-    });
-
-    await this.db.add('orderRecords', record.toObject());
-    this.showAlert('発注記録を保存しました', 'success');
-    this.closeAllModals();
-  }
-
-  // 納品済みにする
-  async markAsDelivered(orderId) {
-    if (!confirm('この発注を「納品済み」にしますか？')) return;
-    const record = await this.db.get('orderRecords', orderId);
-    if (!record) return;
-    record.status = 'delivered';
-    record.deliveredAt = Date.now();
-    await this.db.put('orderRecords', record);
-    this.showAlert('納品済みに更新しました', 'success');
-    await this.loadOrderPending();
-  }
-
-  // 発注記録を削除
-  async deleteOrderRecord(orderId) {
-    if (!confirm('この発注記録を削除しますか？')) return;
-    await this.db.delete('orderRecords', orderId);
-    this.showAlert('発注記録を削除しました', 'success');
-    if (this._orderSubTab === 'pending') {
-      await this.loadOrderPending();
-    } else {
-      await this.loadOrderHistory();
-    }
+    const supplier = part.supplierCode ? await this.db.get('suppliers', part.supplierCode) : null;
+    await this.openPurchaseOrderFromRecommendation(
+      { ...part, supplier: supplier || (part.supplier ? { supplierName: part.supplier } : null) }, '');
   }
 
   // 製品出荷記録をロード（サブタブ切り替え）

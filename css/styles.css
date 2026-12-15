@@ -993,3 +993,147 @@ body {
 .ship-schedule-table tr.ship-date-row .ship-date-badge {
     font-size: 0.8em;
 }
+
+/* ─────────────────────────────────────────────
+   発注記録（購入品・注文）
+   ───────────────────────────────────────────── */
+.po-toolbar {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: var(--spacing-md);
+}
+.po-muted {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+}
+.po-table td {
+    vertical-align: top;
+}
+.po-ops {
+    white-space: nowrap;
+}
+.po-ops .btn + .btn {
+    margin-left: 4px;
+}
+.po-badge {
+    display: inline-block;
+    padding: 1px 8px;
+    border: 1px solid;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    white-space: nowrap;
+}
+.po-kind {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 4px;
+    background: var(--bg-tertiary);
+    font-size: 0.75rem;
+    white-space: nowrap;
+}
+.po-file {
+    color: var(--primary-light);
+    font-size: 0.85rem;
+    word-break: break-all;
+}
+.po-click {
+    cursor: pointer;
+}
+.po-click:hover td {
+    background: var(--bg-hover);
+}
+.modal.po-modal-wide {
+    max-width: 1100px;
+    width: 96%;
+}
+.po-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px 12px;
+}
+.po-grid label,
+.po-line-grid label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+}
+.po-span2 { grid-column: span 2; }
+.po-span3 { grid-column: span 3; }
+.po-fx {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border: 1px dashed var(--border-color);
+    border-radius: 8px;
+}
+.po-h3 {
+    margin: var(--spacing-md) 0 8px;
+    font-size: 1rem;
+}
+.po-line {
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+}
+.po-line-grid {
+    display: grid;
+    grid-template-columns: 2fr 1fr 0.9fr 1.1fr 1fr 1.2fr;
+    gap: 8px 10px;
+    align-items: end;
+}
+.po-line-grid .po-span2 { grid-column: span 2; }
+.po-jpy-cell {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+.po-jpy {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+.po-remove {
+    margin-left: auto;
+}
+.po-att {
+    margin-bottom: 4px;
+}
+.po-drop {
+    display: block;
+    margin-top: 6px;
+    padding: 14px;
+    border: 2px dashed var(--border-color);
+    border-radius: 8px;
+    text-align: center;
+    color: var(--text-muted);
+    cursor: pointer;
+}
+.po-drop.over {
+    border-color: var(--primary);
+    color: var(--text-primary);
+}
+.po-total {
+    margin-top: var(--spacing-sm);
+    text-align: right;
+}
+@media (max-width: 760px) {
+    .po-grid, .po-line-grid { grid-template-columns: 1fr 1fr; }
+    .po-span2, .po-span3, .po-line-grid .po-span2 { grid-column: span 2; }
+}
+.po-table th,
+.po-table td:first-child {
+    white-space: nowrap;
+}
+.po-note {
+    margin-bottom: 10px;
+    padding: 8px 12px;
+    border-left: 3px solid var(--primary);
+    background: var(--bg-tertiary);
+    border-radius: 4px;
+    font-size: 0.9rem;
+}
