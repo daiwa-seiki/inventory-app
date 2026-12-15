@@ -1099,7 +1099,7 @@ class ExcelManager {
             successCount++;
         }
 
-        // 発注番号がある出荷は、出荷予定の残数を減らす（残0で完了 → 出荷予定から消える）
+        // 発注番号がある出荷は、出荷予定の残数を減らし完了にする（残があっても完了 → 出荷予定から消える）
         const withOrder = records.filter(r => r.orderNo && r.applicable);
         const apply = withOrder.length > 0
             ? await orderManager.buildShipmentApplyOps(withOrder, this._currentFileName || '出荷履歴CSV')
