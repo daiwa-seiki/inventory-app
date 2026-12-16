@@ -1707,8 +1707,15 @@ class UIManager {
     );
   }
 
-  /** 絞り込み中の表示（解除ボタン付き） */
-  _shipmentFilterBar(filters, count) {
+  /**
+   * 絞り込み中の表示（解除ボタン付き）
+   *  件数に加えて、引っかかった製品の数量の合計を出す。製品が複数なら製品ごとの内訳も出す
+   * @param {object} filters
+   * @param {Array} list - 絞り込んだ後の行（予定は残数、履歴は出荷数を合計する）
+   * @param {string} qtyLabel - 数量の呼び方（「残数」「出荷数」）
+   */
+  _shipmentFilterBar(filters, list, qtyLabel = '数量') {
+    const count = list.length;
     const labels = [];
     if (filters.keyword) labels.push(`キーワード「${filters.keyword}」`);
     if (filters.status) labels.push(`状態 ${filters.status}`);
@@ -1717,10 +1724,43 @@ class UIManager {
     if (filters.productName) labels.push(`製品名「${filters.productName}」`);
     if (filters.shipmentDate) labels.push(`出荷日 ${filters.shipmentDate}`);
     if (labels.length === 0) return '';
+
+    // 製品ごとの合計（数量の多い順）
+    const byProduct = new Map();
+    for (const r of list) {
+      const key = r.productCode || r.productName || '';
+      const cur = byProduct.get(key) || { code: r.productCode || '', name: r.productName || '', qty: 0, rows: 0 };
+      cur.qty += Number(r.shipmentQuantity) || 0;
+      cur.rows++;
+      byProduct.set(key, cur);
+    }
+    const total = [...byProduct.values()].reduce((a, p) => a + p.qty, 0);
+    const products = [...byProduct.values()].sort((a, b) => b.qty - a.qty || a.code.localeCompare(b.code));
+    const fmt = (n) => n.toLocaleString('ja-JP');
+    const esc = (t) => this._escNote(t);
+
+    const breakdown = products.length > 1 ? `
+        <details class="ship-filter-breakdown">
+          <summary>製品ごとの内訳（${products.length}製品）</summary>
+          <table class="ship-filter-breakdown-table">
+            ${products.map(p => `
+              <tr>
+                <td>${esc(p.code)}</td>
+                <td>${esc(p.name)}</td>
+                <td class="num">${fmt(p.rows)}件</td>
+                <td class="num"><strong>${fmt(p.qty)}</strong></td>
+              </tr>`).join('')}
+          </table>
+        </details>` : '';
+
     return `
-      <div style="display: flex; align-items: center; gap: var(--spacing-sm); margin-bottom: var(--spacing-sm); color: var(--text-secondary);">
-        <span>🔍 絞り込み中: ${labels.join(' ／ ')} … ${count}件</span>
-        <button class="btn btn-sm btn-secondary" onclick="uiManager.clearShipmentFilter()">✕ 解除</button>
+      <div class="ship-filter-bar">
+        <div style="display: flex; align-items: center; flex-wrap: wrap; gap: var(--spacing-sm);">
+          <span>🔍 絞り込み中: ${esc(labels.join(' ／ '))} … ${fmt(count)}件</span>
+          ${count > 0 ? `<span class="ship-filter-total">${products.length}製品・${qtyLabel} 合計 <strong>${fmt(total)}</strong></span>` : ''}
+          <button class="btn btn-sm btn-secondary" onclick="uiManager.clearShipmentFilter()">✕ 解除</button>
+        </div>
+        ${breakdown}
       </div>`;
   }
 
@@ -2187,7 +2227,7 @@ class UIManager {
         <button class="btn btn-sm btn-secondary" title="日付を選んで出荷予定を印刷" onclick="uiManager.showShipmentPrintDialog()">🖨 印刷</button>
         <button class="btn btn-sm btn-primary" onclick="uiManager.showAddShipmentModal()">➕ 出荷予定を追加</button>
       </div>
-      ${this._shipmentFilterBar(filters, shipments.length)}
+      ${this._shipmentFilterBar(filters, shipments, '残数')}
       <div class="table-container">
         <table class="data-table ship-schedule-table">
           <colgroup>
@@ -2540,7 +2580,7 @@ ${sections}
         <div class="ship-toolbar-left">${this._shipmentDateButtons()}</div>
         <button id="import-history-btn" class="btn btn-sm btn-secondary">📥 CSV履歴インポート</button>
       </div>
-      ${this._shipmentFilterBar(filters, records.length)}
+      ${this._shipmentFilterBar(filters, records, '出荷数')}
       <div class="table-container">
         <table class="data-table">
           <thead>
