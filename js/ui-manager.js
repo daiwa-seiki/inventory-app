@@ -1087,10 +1087,14 @@ class UIManager {
         const result = isCsv ? await excelManager.importBomCsv(file) : await excelManager.importExcel(file);
 
         if (result.success) {
-          let message = `インポート完了:\n製品 ${result.productsCount}件、部品 ${result.partsCount}件を登録しました`;
+          let message = result.changedCount === 0
+            ? `インポート完了:\n変更はありませんでした（製品 ${result.productsCount}件・部品 ${result.partsCount}件とも今のデータと同じ）`
+            : `インポート完了:\n製品 新規 ${result.productsAdded}件・変更 ${result.productsUpdated}件（変更なし ${result.productsSame}件）\n` +
+              `部品 新規 ${result.partsAdded}件・変更 ${result.partsUpdated}件（変更なし ${result.partsSame}件）`;
+          if (result.duplicateRows > 0) message += `\n※ 同じ製品・部品の行が ${result.duplicateRows}件重複していたため、後の行を使いました`;
 
           message = this._importMessage(message.replace(/\n/g, '<br>'), result.errors);
-          this._recordImportErrors(isCsv ? 'CSV（製品・部品）' : 'Excel（製品・部品）', file.name, { ...result, message: `製品 ${result.productsCount}件、部品 ${result.partsCount}件を登録` });
+          this._recordImportErrors(isCsv ? 'CSV（製品・部品）' : 'Excel（製品・部品）', file.name, { ...result, message: result.summary });
 
           this.showAlert(message, result.errors && result.errors.length > 0 ? 'warning' : 'success');
 

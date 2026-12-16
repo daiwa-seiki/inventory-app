@@ -108,7 +108,8 @@ class ExcelManager {
     }
 
     /**
-     * データを解析してデータベースに登録（高速版）
+     * データを解析してデータベースに登録
+     * 今のデータと比べ、新規と変更があった製品・部品だけを1回でまとめて保存する（変更なしは何もしない）
      * @param {Array} jsonData - エクセルから読み込んだデータ
      * @returns {Promise<object>} 登録結果
      */
@@ -147,118 +148,155 @@ class ExcelManager {
             );
         }
 
-        const products = new Map();
-        const parts = [];
-        let successCount = 0;
+        // ファイルにある列だけを反映する（無い列は今の値のまま。工程など、ファイルに無い項目も消さない）
+        const has = {
+            productName: productNameIndex !== -1,
+            partName: partNameIndex !== -1,
+            quantity: quantityIndex !== -1,
+            unitCost: unitCostIndex !== -1,
+            supplierCode: supplierCodeIndex !== -1,
+            supplier: supplierNameIndex !== -1
+        };
+        // 「1,200」のような桁区切りや全角数字も数値にする（CSV対策。エクセルの数値はそのまま）
+        const toNum = (v) => {
+            const n = parseFloat(String(v ?? '').normalize('NFKC').replace(/,/g, ''));
+            return isNaN(n) ? 0 : n;
+        };
+        const str = (v) => (v ?? '').toString().trim();
+
+        const fileProducts = new Map();   // 製品番号 → { productName }
+        const fileParts = new Map();      // 製品番号＋部品番号 → 部品の値（同じ組が複数行あれば後の行）
         let skipCount = 0;
+        let duplicateRows = 0;
 
         // データ行を処理（ヘッダー行をスキップ）
         for (let i = 1; i < jsonData.length; i++) {
             const row = jsonData[i];
+            if (!row || row.length === 0) { skipCount++; continue; }
 
-            // 空行をスキップ
-            if (!row || row.length === 0) {
-                skipCount++;
-                continue;
-            }
-
-            const productCode = row[productCodeIndex]?.toString().trim();
-            const productName = row[productNameIndex]?.toString().trim();
-            const partCode = row[partCodeIndex]?.toString().trim();
-            const partName = row[partNameIndex]?.toString().trim();
-            // 「1,200」のような桁区切りや全角数字も数値にする（CSV対策。エクセルの数値はそのまま）
-            const toNum = (v) => parseFloat(String(v ?? '').normalize('NFKC').replace(/,/g, ''));
-            const quantity = quantityIndex !== -1 ? toNum(row[quantityIndex]) : 0;
-            const unitCost = unitCostIndex !== -1 ? toNum(row[unitCostIndex]) : 0;
-            const supplierCode = supplierCodeIndex !== -1 ? row[supplierCodeIndex]?.toString().trim() : '';
-            const supplierName = supplierNameIndex !== -1 ? row[supplierNameIndex]?.toString().trim() : '';
-
+            const productCode = str(row[productCodeIndex]);
+            const partCode = str(row[partCodeIndex]);
             // 必須項目のチェック
-            if (!productCode || !partCode) {
-                skipCount++;
-                continue;
+            if (!productCode || !partCode) { skipCount++; continue; }
+
+            if (!fileProducts.has(productCode)) {
+                fileProducts.set(productCode, { productName: has.productName ? (str(row[productNameIndex]) || productCode) : undefined });
             }
 
-            // 製品を登録（重複チェック）
-            if (!products.has(productCode)) {
-                products.set(productCode, {
-                    productCode,
-                    productName: productName || productCode,
-                    description: '',
-                    createdAt: Date.now(),
-                    updatedAt: Date.now()
-                });
-            }
-
-            // 部品を登録
-            parts.push({
+            const key = `${productCode}\u0000${partCode}`;
+            if (fileParts.has(key)) duplicateRows++;
+            fileParts.set(key, {
                 productCode,
                 partCode,
-                partName: partName || partCode,
-                process: '',
-                quantity: isNaN(quantity) ? 0 : quantity,
-                unitCost: isNaN(unitCost) ? 0 : unitCost,
-                supplierCode: supplierCode || '',
-                supplier: supplierName || '',
-                createdAt: Date.now(),
-                updatedAt: Date.now()
+                partName: has.partName ? (str(row[partNameIndex]) || partCode) : undefined,
+                quantity: has.quantity ? toNum(row[quantityIndex]) : undefined,
+                unitCost: has.unitCost ? toNum(row[unitCostIndex]) : undefined,
+                supplierCode: has.supplierCode ? str(row[supplierCodeIndex]) : undefined,
+                supplier: has.supplier ? str(row[supplierNameIndex]) : undefined
             });
-            successCount++;
         }
 
         const parseTime = performance.now() - startTime;
         console.log(`エクセル解析完了: ${parseTime.toFixed(0)}ms`);
 
-        // データベースに保存
         try {
-            console.log(`${products.size}件の製品、${parts.length}件の部品を登録中...`);
-            const saveStartTime = performance.now();
-
-            // 製品を保存
-            for (const product of products.values()) {
-                await this.db.put('products', product);
+            // 今のデータと比べて、新規と変更があったものだけを保存する
+            const [currentProducts, currentParts] = await Promise.all([
+                this.db.getAll('products'),
+                this.db.getAll('parts')
+            ]);
+            const productByCode = new Map(currentProducts.map(p => [p.productCode, p]));
+            const partByKey = new Map();
+            for (const p of currentParts) {
+                const key = `${p.productCode}\u0000${p.partCode}`;
+                if (!partByKey.has(key)) partByKey.set(key, p);
             }
 
-            // 部品を保存（既存の場合は更新、新規の場合は追加）
-            let addedCount = 0;
-            let updatedCount = 0;
+            // 値が同じか（空欄と未設定は同じ、数値は数値として比べる）
+            const sameStr = (a, b) => str(a) === str(b);
+            const sameNum = (a, b) => (Number(a) || 0) === (Number(b) || 0);
 
-            for (const part of parts) {
-                // 製品番号と部品番号の組み合わせで既存部品を検索
-                const existingParts = await this.db.getByIndex('parts', 'productCode_partCode', [part.productCode, part.partCode]);
+            const now = Date.now();
+            const ops = [];
+            const stat = { productsAdded: 0, productsUpdated: 0, productsSame: 0, partsAdded: 0, partsUpdated: 0, partsSame: 0 };
 
-                if (existingParts && existingParts.length > 0) {
-                    // 既存部品が見つかった場合は更新
-                    const existing = existingParts[0];
-                    part.id = existing.id; // 既存のIDを使用
-                    part.createdAt = existing.createdAt; // 作成日時は保持
-                    part.updatedAt = Date.now(); // 更新日時は現在時刻
-                    await this.db.put('parts', part);
-                    updatedCount++;
+            // 製品
+            for (const [productCode, f] of fileProducts) {
+                const existing = productByCode.get(productCode);
+                if (!existing) {
+                    ops.push({ op: 'put', store: 'products', data: {
+                        productCode,
+                        productName: f.productName ?? productCode,
+                        description: '',
+                        createdAt: now,
+                        updatedAt: now
+                    } });
+                    stat.productsAdded++;
+                } else if (f.productName !== undefined && !sameStr(existing.productName, f.productName)) {
+                    ops.push({ op: 'put', store: 'products', data: { ...existing, productName: f.productName, updatedAt: now } });
+                    stat.productsUpdated++;
                 } else {
-                    // 新規部品の場合は追加
-                    delete part.id; // idは自動生成
-                    await this.db.add('parts', part);
-                    addedCount++;
+                    stat.productsSame++;
                 }
             }
 
-            console.log(`部品: 新規追加 ${addedCount}件、更新 ${updatedCount}件`);
+            // 部品
+            const STR_FIELDS = ['partName', 'supplierCode', 'supplier'];
+            const NUM_FIELDS = ['quantity', 'unitCost'];
+            for (const [key, f] of fileParts) {
+                const existing = partByKey.get(key);
+                if (!existing) {
+                    ops.push({ op: 'add', store: 'parts', data: {
+                        productCode: f.productCode,
+                        partCode: f.partCode,
+                        partName: f.partName ?? f.partCode,
+                        process: '',
+                        quantity: f.quantity ?? 0,
+                        unitCost: f.unitCost ?? 0,
+                        supplierCode: f.supplierCode ?? '',
+                        supplier: f.supplier ?? '',
+                        createdAt: now,
+                        updatedAt: now
+                    } });
+                    stat.partsAdded++;
+                    continue;
+                }
+                const changes = {};
+                for (const k of STR_FIELDS) {
+                    if (f[k] !== undefined && !sameStr(existing[k], f[k])) changes[k] = f[k];
+                }
+                for (const k of NUM_FIELDS) {
+                    if (f[k] !== undefined && !sameNum(existing[k], f[k])) changes[k] = f[k];
+                }
+                if (Object.keys(changes).length > 0) {
+                    // 工程・作成日時など、ファイルに無い項目はそのまま
+                    ops.push({ op: 'put', store: 'parts', data: { ...existing, ...changes, updatedAt: now } });
+                    stat.partsUpdated++;
+                } else {
+                    stat.partsSame++;
+                }
+            }
 
-
-            const saveTime = performance.now() - saveStartTime;
-            console.log(`登録完了: ${saveTime.toFixed(0)}ms`);
+            // まとめて1回で保存（1件ずつ保存すると、そのたびに部品データ全体を送り直すため遅い）
+            const saveStartTime = performance.now();
+            if (ops.length > 0) await this.db.batch(ops);
+            console.log(`登録完了: ${ops.length}件 ${(performance.now() - saveStartTime).toFixed(0)}ms`, stat);
 
             const totalTime = performance.now() - startTime;
-            console.log(`総処理時間: ${totalTime.toFixed(0)}ms`);
+            const summary =
+                `製品 新規${stat.productsAdded}件・変更${stat.productsUpdated}件・変更なし${stat.productsSame}件、` +
+                `部品 新規${stat.partsAdded}件・変更${stat.partsUpdated}件・変更なし${stat.partsSame}件`;
 
             return {
                 success: true,
-                productsCount: products.size,
-                partsCount: parts.length,
-                partsAdded: addedCount,
-                partsUpdated: updatedCount,
-                message: `インポート完了: 製品 ${products.size}件、部品 新規${addedCount}件/更新${updatedCount}件 (${(totalTime / 1000).toFixed(1)}秒)`
+                ...stat,
+                productsCount: fileProducts.size,
+                partsCount: fileParts.size,
+                changedCount: ops.length,
+                skipCount,
+                duplicateRows,
+                summary,
+                message: `インポート完了: ${summary} (${(totalTime / 1000).toFixed(1)}秒)`
             };
         } catch (error) {
             console.error('インポートエラー:', error);
