@@ -1692,7 +1692,8 @@ class UIManager {
    *  shipmentDate: 出荷日の完全一致
    */
   _filterShipments(list, filters) {
-    const has = (v, q) => (v || '').toString().toLowerCase().includes(q.toLowerCase());
+    // 全角/半角・大文字/小文字・カタカナ/ひらがな・記号の違いを無視
+    const has = (v, q) => FuzzyMatch.has(v, q);
     return list.filter(s =>
       (!filters.keyword || has(s.orderNo, filters.keyword) || has(s.productCode, filters.keyword) || has(s.productName, filters.keyword) || has(s.note, filters.keyword)) &&
       (!filters.orderNo || has(s.orderNo, filters.orderNo)) &&
@@ -2991,7 +2992,7 @@ ${sections}
     const count = modal.querySelector('#import-error-count');
     let shown = rows;
     const render = (q) => {
-      shown = q ? rows.filter(r => r.text.toLowerCase().includes(q.toLowerCase()) || r.line === q) : rows;
+      shown = q ? rows.filter(r => FuzzyMatch.has(r.text, q) || r.line === q) : rows;
       tbody.innerHTML = shown.map(r => `<tr><td>${esc(r.line)}</td><td>${esc(r.text)}</td></tr>`).join('') ||
         '<tr><td colspan="2" style="text-align:center;color:var(--text-muted);">該当なし</td></tr>';
       count.textContent = `${shown.length.toLocaleString('ja-JP')} / ${rows.length.toLocaleString('ja-JP')}件`;
@@ -3094,8 +3095,8 @@ ${sections}
     if (filters.kubun) logs = logs.filter(l => l.kubun === filters.kubun);
     if (filters.notMjs) logs = logs.filter(l => !l.mjsDone);
     if (filters.keyword) {
-      const q = filters.keyword.toLowerCase();
-      logs = logs.filter(l => [l.orderNo, l.productCode, l.productName, l.content, l.fileName].some(v => String(v || '').toLowerCase().includes(q)));
+      const q = filters.keyword;
+      logs = logs.filter(l => FuzzyMatch.hasAny([l.orderNo, l.productCode, l.productName, l.content, l.fileName], q));
     }
     const total = logs.length;
     const shown = logs.slice(0, 1000);

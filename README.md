@@ -72,6 +72,6 @@
 | `js/order-manager.js` | 受注管理（EDI・受注台帳・出荷の反映） |
 | `js/excel-manager.js` | Excel / CSV の取込・出力 |
 | `js/ui-manager.js`, `js/search-manager.js` | 画面表示・検索 |
-| `js/fuzzy-match.js` | あいまい検索（表記ゆれを吸収して候補を並べる） |
+| `js/fuzzy-match.js` | あいまい検索（全角/半角・大文字/小文字・カタカナ/ひらがな・記号の違いを無視。アプリ内のすべての検索・絞り込みで使う） |
 | `js/inventory-logic.js`, `js/cost-calculator.js`, `js/models.js` | 在庫計算・原価計算・データの形 |
 | `js/vendor/` | Microsoft のログイン用ライブラリ（MSAL） |
