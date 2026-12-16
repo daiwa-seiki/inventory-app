@@ -777,6 +777,40 @@ body {
     flex-shrink: 0;
 }
 
+/* 製品出荷記録: 絞り込み中の表示（件数・数量の合計・製品ごとの内訳） */
+.ship-filter-bar {
+    margin-bottom: var(--spacing-sm);
+    color: var(--text-secondary);
+}
+.ship-filter-total {
+    padding: 2px 10px;
+    border-radius: 999px;
+    background: var(--bg-hover);
+    color: var(--text-primary);
+}
+.ship-filter-total strong {
+    font-size: 1.1rem;
+}
+.ship-filter-breakdown {
+    margin-top: 6px;
+}
+.ship-filter-breakdown summary {
+    cursor: pointer;
+    font-size: 0.9rem;
+}
+.ship-filter-breakdown-table {
+    margin-top: 4px;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+}
+.ship-filter-breakdown-table td {
+    padding: 2px 12px 2px 0;
+    border-bottom: 1px solid var(--border-color);
+}
+.ship-filter-breakdown-table td.num {
+    text-align: right;
+}
+
 /* 製品出荷予定: 納品先（取引先）ごとのタブ */
 .ship-customer-tabs {
     display: flex;
