@@ -107,10 +107,10 @@
     async loadPurchaseHistory(keyword = this._poHistoryKeyword || '') {
       this._poHistoryKeyword = keyword;
       const container = document.getElementById('order-subtab-content');
-      const k = PurchaseManager.nameKey(keyword);
+      // 全角/半角・大文字/小文字・カタカナ/ひらがな・記号の違いを無視
       const orders = (await this._pm().getOrders())
-        .filter(o => !k || PurchaseManager.nameKey([o.vendorName, o.vendorOrderNo, o.memo, o.orderedBy,
-          ...(o.lines || []).flatMap(l => [l.itemName, l.description, l.partCode])].join(' ')).includes(k))
+        .filter(o => !keyword || FuzzyMatch.has([o.vendorName, o.vendorOrderNo, o.memo, o.orderedBy,
+          ...(o.lines || []).flatMap(l => [l.itemName, l.description, l.partCode])].join(' '), keyword))
         .sort((a, b) => String(b.orderDate).localeCompare(String(a.orderDate)) || (b.createdAt || 0) - (a.createdAt || 0));
       container.innerHTML = `
         <div class="po-toolbar">
@@ -167,9 +167,8 @@
       this._poItemKeyword = keyword;
       const container = document.getElementById('order-subtab-content');
       const [items, orders] = await Promise.all([this._pm().getItems(), this._pm().getOrders()]);
-      const k = PurchaseManager.nameKey(keyword);
       const rows = PurchaseManager.summarize(items, orders)
-        .filter(r => !k || PurchaseManager.nameKey(`${r.item.name} ${r.item.kind} ${r.last?.order.vendorName || ''} ${r.last?.line.partCode || ''}`).includes(k))
+        .filter(r => !keyword || FuzzyMatch.has(`${r.item.name} ${r.item.kind} ${r.last?.order.vendorName || ''} ${r.last?.line.partCode || ''}`, keyword))
         .sort((a, b) => String(b.last?.order.orderDate || '').localeCompare(String(a.last?.order.orderDate || '')));
       container.innerHTML = `
         <div class="po-toolbar">

@@ -255,7 +255,7 @@ class SearchManager {
         const store = window.uiManager?._shipmentSubTab === 'history' ? 'shipmentHistory' : 'shipmentSchedules';
         let rows = await this.db.getAll(store);
         if (store === 'shipmentSchedules') rows = rows.filter(isActiveShipment);
-        const has = (v) => (v || '').toString().toLowerCase().includes(lowerQuery);
+        const has = (v) => FuzzyMatch.has(v, lowerQuery);
 
         const products = new Map();
         const orders = new Map();
@@ -282,34 +282,21 @@ class SearchManager {
      */
     fuzzyMatch(text, query) {
         if (!text) return false;
-        const lowerText = text.toLowerCase();
-        const lowerQuery = query.toLowerCase();
-
-        // 完全一致または部分一致
-        if (lowerText.includes(lowerQuery)) return true;
-
-        // ファジーマッチング: queryの各文字が順番に含まれているか
-        let textIndex = 0;
-        for (let i = 0; i < lowerQuery.length; i++) {
-            textIndex = lowerText.indexOf(lowerQuery[i], textIndex);
-            if (textIndex === -1) return false;
-            textIndex++;
-        }
-        return true;
+        // 全角/半角・大文字/小文字・カタカナ/ひらがな・記号の違いを無視して、
+        // 部分一致 か 文字が順番どおりに含まれていれば一致
+        return FuzzyMatch.has(text, query) || FuzzyMatch.hasInOrder(text, query);
     }
 
     /**
      * マッチ部分をハイライト
      */
     highlightMatch(text, query) {
-        const lowerText = text.toLowerCase();
-        const lowerQuery = query.toLowerCase();
-
-        const index = lowerText.indexOf(lowerQuery);
-        if (index !== -1) {
-            return text.substring(0, index) +
-                `<span class="highlight-match">${text.substring(index, index + query.length)}</span>` +
-                text.substring(index + query.length);
+        // 表記ゆれを無視して、元の文字列のどこに一致したかを探す
+        const hit = FuzzyMatch.locate(text, query);
+        if (hit) {
+            return text.substring(0, hit.start) +
+                `<span class="highlight-match">${text.substring(hit.start, hit.end)}</span>` +
+                text.substring(hit.end);
         }
         return text;
     }
@@ -385,18 +372,12 @@ class SearchManager {
         const allParts = await this.db.getAll('parts');
         const lowerQuery = query.toLowerCase();
 
-        const matched = allParts.filter(p =>
-            p.partCode?.toLowerCase().includes(lowerQuery) ||
-            p.partName?.toLowerCase().includes(lowerQuery)
-        );
+        const matched = allParts.filter(p => FuzzyMatch.hasAny([p.partCode, p.partName], lowerQuery));
 
         if (matched.length === 0) {
             // 部品で見つからなければ製品番号・製品名で探す
             const products = await this.db.getAll('products');
-            const hitProduct = products.find(p =>
-                p.productCode?.toLowerCase().includes(lowerQuery) ||
-                p.productName?.toLowerCase().includes(lowerQuery)
-            );
+            const hitProduct = products.find(p => FuzzyMatch.hasAny([p.productCode, p.productName], lowerQuery));
             if (hitProduct) {
                 this.navigateToProduct(hitProduct.productCode);
                 return;
@@ -527,7 +508,7 @@ class SearchManager {
         let node;
         while (node = walker.nextNode()) {
             const text = node.textContent.trim();
-            if (text && text.toLowerCase().includes(lowerQuery)) {
+            if (text && FuzzyMatch.has(text, lowerQuery)) {
                 const element = node.parentElement;
                 const isVisible = element.offsetParent !== null;
                 const isInsideAccordion = element.closest('.accordion-body') !== null;
