@@ -2143,9 +2143,51 @@ class UIManager {
     });
   }
 
-  /** 納品先タブを切り替える */
+  /**
+   * 納品先タブの HTML（出荷予定・出荷履歴で共通。選んだタブは両方で同じ）
+   * @param {Function} countOf - 納品先id（'all' も）→ タブに出す件数
+   */
+  _shipmentCustomerTabsHtml(customers, cur, countOf) {
+    const namesUnset = customers.every(c => !c.name);
+    return `
+      <div class="ship-customer-tabs">
+        ${[...customers, { id: 'all' }].map(c => `
+          <button class="ship-customer-tab ${cur === c.id ? 'active' : ''}" onclick="uiManager.switchShipmentCustomer('${c.id}')">
+            ${c.id === 'all' ? 'すべて' : this._escNote(this._customerLabel(c))}
+            ${c.id === 'edi' ? '<span class="ship-customer-edi">EDI</span>' : ''}
+            <span class="ship-customer-count">${countOf(c.id)}</span>
+          </button>`).join('')}
+        <button class="btn btn-sm btn-secondary ship-customer-setting" onclick="uiManager.showShipmentCustomerDialog()"
+          title="タブに出す取引先の名前を登録・追加">⚙ 納品先の設定</button>
+      </div>
+      ${namesUnset ? `<div class="form-hint" style="margin-bottom: var(--spacing-sm);">「⚙ 納品先の設定」で取引先の名前を登録し、FAXで受ける取引先を追加すると、タブで分けて表示できます。</div>` : ''}`;
+  }
+
+  /** 今の納品先タブ（無い取引先なら EDI の取引先に戻す） */
+  _currentShipmentCustomer(customers) {
+    if (!this._shipmentCustomer || (this._shipmentCustomer !== 'all' && !customers.some(c => c.id === this._shipmentCustomer))) {
+      this._shipmentCustomer = 'edi';
+    }
+    return this._shipmentCustomer;
+  }
+
+  /**
+   * 出荷履歴の納品先 id を決める関数を作る
+   * 同じ発注番号の出荷予定の納品先に合わせる（出荷予定の納品先を変えれば、履歴も付いてくる）。
+   * 出荷予定に無い発注番号は EDI の取引先
+   */
+  async _historyCustomerResolver(schedules) {
+    const byOrder = new Map((schedules || await this.db.getAll('shipmentSchedules')).map(s => [s.id, this._customerIdOf(s)]));
+    return (h) => byOrder.get(OrderManager.normalizeOrderNo(h.orderNo || '')) || h.customerId || 'edi';
+  }
+
+  /** 納品先タブを切り替える（出荷予定・出荷履歴のどちらでも） */
   async switchShipmentCustomer(id) {
     this._shipmentCustomer = id;
+    if (this._shipmentSubTab === 'history') {
+      await this.loadShipmentHistory(this._historyFilters || {});
+      return;
+    }
     const status = this._scheduleFilters?.status;
     await this.loadShipmentSchedule(status ? { status } : {});
   }
@@ -2155,8 +2197,11 @@ class UIManager {
     const container = document.getElementById('shipment-subtab-content');
     // 出荷履歴にある発注番号が出荷予定に残っていたら、ここで完了にする（同じ発注番号を両方に残さない）
     try {
-      const closed = await orderManager.closeShippedSchedules();
-      if (closed > 0) this.showAlert(`出荷履歴にある発注番号 ${closed}件を、出荷予定から外しました（完了）`);
+      const { closed, reopened } = await orderManager.closeShippedSchedules();
+      const msgs = [];
+      if (closed > 0) msgs.push(`出荷履歴にある発注番号 ${closed}件を、出荷予定から外しました（完了）`);
+      if (reopened > 0) msgs.push(`EDIに対応していない取引先の出荷予定 ${reopened}件を、残があるため出荷予定に戻しました`);
+      if (msgs.length) this.showAlert(msgs.join('<br>'));
     } catch (error) {
       console.error('出荷履歴との照合に失敗:', error);
     }
@@ -2165,26 +2210,11 @@ class UIManager {
     // 納品先タブ（既定は EDI の取引先）
     const customers = await this._getShipmentCustomers();
     this._shipmentCustomers = customers;
-    if (!this._shipmentCustomer || (this._shipmentCustomer !== 'all' && !customers.some(c => c.id === this._shipmentCustomer))) {
-      this._shipmentCustomer = 'edi';
-    }
-    const cur = this._shipmentCustomer;
+    const cur = this._currentShipmentCustomer(customers);
     const inTab = (s) => cur === 'all' || this._customerIdOf(s) === cur;
     const customerName = (s) => this._customerLabel(customers.find(c => c.id === this._customerIdOf(s)));
     const activeCount = (id) => allSchedules.filter(s => isActiveShipment(s) && (id === 'all' || this._customerIdOf(s) === id)).length;
-    const namesUnset = customers.every(c => !c.name);
-    const customerTabs = `
-      <div class="ship-customer-tabs">
-        ${[...customers, { id: 'all' }].map(c => `
-          <button class="ship-customer-tab ${cur === c.id ? 'active' : ''}" onclick="uiManager.switchShipmentCustomer('${c.id}')">
-            ${c.id === 'all' ? 'すべて' : this._escNote(this._customerLabel(c))}
-            ${c.id === 'edi' ? '<span class="ship-customer-edi">EDI</span>' : ''}
-            <span class="ship-customer-count">${activeCount(c.id)}</span>
-          </button>`).join('')}
-        <button class="btn btn-sm btn-secondary ship-customer-setting" onclick="uiManager.showShipmentCustomerDialog()"
-          title="タブに出す取引先の名前を登録・追加">⚙ 納品先の設定</button>
-      </div>
-      ${namesUnset ? `<div class="form-hint" style="margin-bottom: var(--spacing-sm);">「⚙ 納品先の設定」で取引先の名前を登録し、FAXで受ける取引先を追加すると、タブで分けて表示できます。</div>` : ''}`;
+    const customerTabs = this._shipmentCustomerTabsHtml(customers, cur, activeCount);
 
     let shipments = allSchedules.filter(inTab);
 
@@ -2559,7 +2589,20 @@ ${sections}
   // 製品出荷履歴サブ画面
   async loadShipmentHistory(filters = {}) {
     const container = document.getElementById('shipment-subtab-content');
-    let records = await this.db.getAll('shipmentHistory');
+    this._historyFilters = filters;
+    const allRecords = await this.db.getAll('shipmentHistory');
+
+    // 納品先タブ（出荷予定と同じタブ。どの納品先かは同じ発注番号の出荷予定に合わせる）
+    const customers = await this._getShipmentCustomers();
+    this._shipmentCustomers = customers;
+    const cur = this._currentShipmentCustomer(customers);
+    const customerOfHistory = await this._historyCustomerResolver();
+    const inTab = (h) => cur === 'all' || customerOfHistory(h) === cur;
+    const customerName = (h) => this._customerLabel(customers.find(c => c.id === customerOfHistory(h)));
+    const countOf = (id) => allRecords.filter(h => id === 'all' || customerOfHistory(h) === id).length;
+    const customerTabs = this._shipmentCustomerTabsHtml(customers, cur, countOf);
+
+    let records = allRecords.filter(inTab);
 
     records.sort((a, b) => {
       const dateCompare = new Date(b.shipmentDate) - new Date(a.shipmentDate);
@@ -2569,12 +2612,14 @@ ${sections}
 
     records = this._filterShipments(records, filters);
 
-    const allRecords = await this.db.getAll('shipmentHistory');
-    const uniqueProductCodes = [...new Set(allRecords.map(r => r.productCode))].sort();
-    const uniqueProductNames = [...new Set(allRecords.map(r => r.productName))].sort();
-    const uniqueShipmentDates = [...new Set(allRecords.map(r => r.shipmentDate))].sort().reverse();
+    const tabRecords = allRecords.filter(inTab);
+    const uniqueProductCodes = [...new Set(tabRecords.map(r => r.productCode))].sort();
+    const uniqueProductNames = [...new Set(tabRecords.map(r => r.productName))].sort();
+    const uniqueShipmentDates = [...new Set(tabRecords.map(r => r.shipmentDate))].sort().reverse();
 
     container.innerHTML = `
+      ${customerTabs}
+      ${cur !== 'edi' && cur !== 'all' ? `<div class="form-hint" style="margin-bottom: var(--spacing-sm);">この取引先は、出荷履歴の出荷数だけ出荷予定の残数を減らします（残が0になるまで出荷予定に残ります）。</div>` : ''}
       <div class="ship-toolbar">
         <input type="file" id="history-csv-import-input" accept=".csv" style="display: none;" />
         <div class="ship-toolbar-left">${this._shipmentDateButtons()}</div>
@@ -2626,7 +2671,7 @@ ${sections}
             </tr>
           </thead>
           ${this._renderShipmentDateGroups(records, 'history', r => `
-                <td>${r.orderNo || '-'}</td>
+                <td>${cur === 'all' ? `<span class="ship-customer-badge">${this._escNote(customerName(r))}</span> ` : ''}${r.orderNo || '-'}</td>
                 <td>${r.productCode}</td>
                 <td>${r.productName}</td>
                 <td>${r.shipmentQuantity.toLocaleString('ja-JP')}</td>
@@ -2896,10 +2941,13 @@ ${sections}
           this.showAlert(`発注番号 ${orderNo} はすでに登録されています`, 'danger');
           return;
         }
-        const shipped = OrderManager.shippedOrderNos(await this.db.getAll('shipmentHistory'));
-        if (shipped.has(orderNo)) {
-          this.showAlert(`発注番号 ${orderNo} は製品出荷履歴にあるため、出荷予定には追加できません`, 'danger');
-          return;
+        // EDI の取引先は、出荷履歴にある発注番号を出荷予定に置かない（EDI に対応していない取引先は、出荷数を差し引いて追加する）
+        if (customerId === 'edi') {
+          const shipped = OrderManager.shippedOrderNos(await this.db.getAll('shipmentHistory'));
+          if (shipped.has(orderNo)) {
+            this.showAlert(`発注番号 ${orderNo} は製品出荷履歴にあるため、出荷予定には追加できません`, 'danger');
+            return;
+          }
         }
         data.id = orderNo;
       }
@@ -2912,9 +2960,18 @@ ${sections}
       OrderManager.recalc(data);
     }
 
+    // 新規で発注番号があれば、先に取り込まれていた出荷履歴の分を差し引く
+    let extraOps = [];
+    let appliedHistory = 0;
+    if (!existing && data.id) {
+      ({ ops: extraOps, applied: appliedHistory } = await orderManager.applyPendingHistoryTo(data));
+    }
+
     try {
-      await this.db.put('shipmentSchedules', data);
-      this.showAlert(this.currentShipmentId ? '出荷予定を更新しました' : '出荷予定を追加しました');
+      await this.db.batch([{ op: 'put', store: 'shipmentSchedules', data }, ...extraOps]);
+      this.showAlert(this.currentShipmentId ? '出荷予定を更新しました'
+        : appliedHistory > 0 ? `出荷予定を追加しました（出荷履歴にある出荷 ${appliedHistory}件を差し引き、残 ${data.shipmentQuantity}）`
+        : '出荷予定を追加しました');
       this.closeAllModals();
       // 保存した納品先のタブを開く（「すべて」タブはそのまま）
       if (this._shipmentCustomer !== 'all') this._shipmentCustomer = customerId;
