@@ -5,8 +5,9 @@
  *  - EDI取込        : EDIのCSV（Shift_JIS）を読み、新規・変更・取消を出荷予定に反映
  *  - Excel台帳取込  : Excel受注台帳（.xlsm）の「受注台帳」シートを初期データとして読み込む
  *  - 出荷の反映     : 出荷履歴の取込で、発注番号が一致する出荷予定の残数を減らす
- *  - 出荷済の除外   : 出荷履歴にある発注番号は、数量に関係なく出荷予定を「完了」にする
+ *  - 出荷済の除外   : EDI の取引先は、出荷履歴にある発注番号なら数量に関係なく出荷予定を「完了」にする
  *                     （同じ発注番号が出荷履歴と出荷予定の両方に残らないようにする。分納の残も打ち切る）
+ *                     EDI に対応していない取引先（FAX・手入力）は、出荷数だけ残数を減らし、残が0になったら「完了」
  *
  * 出荷予定1件のデータ:
  *  id / orderNo     … 発注番号-明細番号（キー）
@@ -101,6 +102,11 @@ class OrderManager {
         return s;
     }
 
+    /** EDI の取引先の出荷予定か（納品先が未設定のものも EDI の取引先とみなす） */
+    static isEdiCustomer(s) {
+        return !s?.customerId || s.customerId === 'edi';
+    }
+
     /** 出荷履歴に載っている発注番号（数量が1以上の行）の一覧 */
     static shippedOrderNos(history) {
         return new Set(history
@@ -114,6 +120,8 @@ class OrderManager {
      */
     static closeIfShipped(s, shippedSet) {
         if (!s || (s.status || '有効') !== '有効' || !shippedSet.has(s.id)) return false;
+        // EDI に対応していない取引先は、残数が0になるまで出荷予定に残す
+        if (!OrderManager.isEdiCustomer(s)) return false;
         const cut = Math.max(0, (Number(s.orderQty) || 0) - (Number(s.shippedQty) || 0));
         s.status = '完了';
         if (s.needsCheck === '完了扱いの注文に変更が来た。要確認') s.needsCheck = '';
@@ -124,17 +132,48 @@ class OrderManager {
     /**
      * いま保存されている出荷予定のうち、出荷履歴にある発注番号のものを「完了」にする
      * （出荷予定の画面を開いたときに呼ぶ。直すものが無ければ何も書き込まない）
-     * @returns {Promise<number>} 完了にした件数
+     * EDI に対応していない取引先で、以前の仕組みで残を打ち切って完了にしたものは有効に戻す
+     * @returns {Promise<{closed: number, reopened: number}>} 完了にした件数・有効に戻した件数
      */
     async closeShippedSchedules() {
-        const [schedules, history] = await Promise.all([
+        const [schedules, history, ediLog] = await Promise.all([
             this.db.getAll('shipmentSchedules'),
-            this.db.getAll('shipmentHistory')
+            this.db.getAll('shipmentHistory'),
+            this.db.getAll('ediLog')
         ]);
         const shippedSet = OrderManager.shippedOrderNos(history);
         const at = Date.now();
         const ops = [];
         let n = 0;
+        let reopened = 0;
+
+        // EDI に対応していない取引先で、以前の仕組みで「出荷履歴あり」として残を打ち切って完了にしたものは、有効に戻す
+        const cutByHistory = new Set(ediLog
+            .filter(l => l.kubun === '出荷' && /打ち切り/.test(l.content || ''))
+            .map(l => l.orderNo));
+        const reopenedNow = new Set(ediLog
+            .filter(l => l.result === '有効に戻す')
+            .map(l => l.orderNo));
+        for (const orig of schedules) {
+            if (OrderManager.isEdiCustomer(orig) || orig.status !== '完了') continue;
+            if (!cutByHistory.has(orig.id) || reopenedNow.has(orig.id)) continue;
+            const remain = (Number(orig.orderQty) || 0) - (Number(orig.shippedQty) || 0);
+            if (remain <= 0) continue;
+            const s = { ...orig, status: '有効', updatedAt: at };
+            OrderManager.recalc(s);
+            n++;
+            reopened++;
+            ops.push({ op: 'put', store: 'shipmentSchedules', data: s });
+            ops.push({
+                op: 'put', store: 'ediLog', data: {
+                    id: `EDI_${at}_R${String(n).padStart(4, '0')}`,
+                    importedAt: at, fileName: '出荷履歴との照合', orderNo: s.id, kubun: '出荷', result: '有効に戻す',
+                    content: `EDI非対応の取引先のため、打ち切っていた残 ${remain} を出荷予定に戻す`,
+                    productCode: s.productCode, productName: s.productName, mjsDone: true
+                }
+            });
+        }
+
         for (const orig of schedules) {
             const s = { ...orig };
             const cut = OrderManager.closeIfShipped(s, shippedSet);
@@ -152,7 +191,7 @@ class OrderManager {
             });
         }
         if (ops.length) await this.db.batch(ops);
-        return n;
+        return { closed: n - reopened, reopened };
     }
 
     /** Shift_JIS のファイルを文字列で読む */
@@ -596,6 +635,42 @@ class OrderManager {
         };
     }
 
+    /**
+     * 手入力で出荷予定を追加したとき、先に取り込まれていた出荷履歴（同じ発注番号・未反映）を反映する
+     * @param {object} s - 追加する出荷予定（書き換える）
+     * @returns {Promise<{ops: Array, applied: number}>} 出荷履歴・反映履歴の書き込み操作
+     */
+    async applyPendingHistoryTo(s) {
+        if (!s?.orderNo) return { ops: [], applied: 0 };
+        const pending = (await this.db.getAll('shipmentHistory'))
+            .filter(h => h.applied === false && (Number(h.shipmentQuantity) || 0) > 0 &&
+                OrderManager.normalizeOrderNo(h.orderNo) === s.id);
+        if (pending.length === 0) return { ops: [], applied: 0 };
+        const at = Date.now();
+        const ops = [];
+        pending.forEach((h, k) => {
+            const before = Math.max(0, (Number(s.orderQty) || 0) - (Number(s.shippedQty) || 0));
+            s.shippedQty = (Number(s.shippedQty) || 0) + (Number(h.shipmentQuantity) || 0);
+            const after = Math.max(0, s.orderQty - s.shippedQty);
+            let content = `先に取り込まれていた出荷 ${h.shipmentQuantity}個（${OrderManager.fmtDate(h.shipmentDate)}）を反映 残 ${before}→${after}`;
+            if (s.status === '有効' && (OrderManager.isEdiCustomer(s) || after === 0)) {
+                s.status = '完了';
+                content += after === 0 ? ' → 完了' : ` → 完了（出荷履歴ありのため残 ${after} を打ち切り）`;
+            }
+            ops.push({ op: 'put', store: 'shipmentHistory', data: { ...h, applied: true } });
+            ops.push({
+                op: 'put', store: 'ediLog', data: {
+                    id: `EDI_${at}_M${String(k + 1).padStart(4, '0')}`,
+                    importedAt: at, fileName: h.slipNo ? `売上伝票 ${h.slipNo}` : '出荷履歴', orderNo: s.id,
+                    kubun: '出荷', result: '出荷済数を更新', content,
+                    productCode: s.productCode, productName: s.productName, mjsDone: true
+                }
+            });
+        });
+        OrderManager.recalc(s);
+        return { ops, applied: pending.length };
+    }
+
     // ------------------------------------------------------------
     // 出荷履歴 → 出荷予定の残数を減らす
     // ------------------------------------------------------------
@@ -620,7 +695,7 @@ class OrderManager {
             const s = map.get(h.orderNo);
             if (!s) {
                 errors.push(`行 ${h.line}: 発注番号 ${h.orderNo} が出荷予定にありません` +
-                    `（出荷履歴には登録しました。あとでこの発注番号がEDIで届いたら、自動で出荷済に反映します）`);
+                    `（出荷履歴には登録しました。あとでこの発注番号がEDIで届くか、出荷予定に手入力したら、自動で出荷済に反映します）`);
                 continue;
             }
             if (h.id) appliedIds.add(h.id);
@@ -628,8 +703,15 @@ class OrderManager {
             s.shippedQty = (Number(s.shippedQty) || 0) + h.shipmentQuantity;
             const after = Math.max(0, s.orderQty - s.shippedQty);
             let content = `出荷 ${h.shipmentQuantity}個（${OrderManager.fmtDate(h.shipmentDate)}）残 ${before}→${after}`;
-            // 出荷履歴に載った発注番号は、残があっても完了にする（分納の残も打ち切る）
-            if (s.status === '有効') {
+            // EDI の取引先: 出荷履歴に載った発注番号は、残があっても完了にする（分納の残も打ち切る）
+            // それ以外の取引先: 残が0になったときだけ完了（残があれば出荷予定に残す）
+            if (s.status === '有効' && !OrderManager.isEdiCustomer(s)) {
+                if (after === 0) {
+                    s.status = '完了';
+                    content += ' → 完了';
+                    completed++;
+                }
+            } else if (s.status === '有効') {
                 s.status = '完了';
                 content += after === 0 ? ' → 完了' : ` → 完了（出荷履歴ありのため残 ${after} を打ち切り）`;
                 completed++;
