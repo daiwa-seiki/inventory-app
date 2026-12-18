@@ -261,6 +261,7 @@ class UIManager {
 
     // 後で参照できるよう保存（遅延描画・検索用）
     this._partsData = productList;
+    this._buildPartUsage(parts, products);
     if (!this._expandedParts) this._expandedParts = new Set();
 
     const accordionHTML = productList.length > 0
@@ -355,7 +356,7 @@ class UIManager {
           <tbody>
             ${product.parts.map(p => `
               <tr data-part-code="${p.partCode}">
-                <td>${p.partCode}</td>
+                <td>${p.partCode} ${this._partUsageButton(p.partCode, product.productCode)}</td>
                 <td>${p.partName}</td>
                 <td>${ModelUtils.formatCurrency(p.unitCost)}</td>
                 <td class="number-display">${p.quantity}</td>
@@ -373,6 +374,109 @@ class UIManager {
         </table>
       </div>
     `;
+  }
+
+  // ─────────────────────────────────────────────
+  // この部品を使っている製品（構成表の逆引き）
+  // ─────────────────────────────────────────────
+
+  /** 部品番号 → 使っている製品の一覧 を作っておく（画面を開くたびに作り直す） */
+  _buildPartUsage(parts, products) {
+    const nameOf = new Map(products.map(p => [p.productCode, p.productName]));
+    const usage = new Map();
+    for (const p of parts) {
+      if (!p.partCode) continue;
+      if (!usage.has(p.partCode)) usage.set(p.partCode, []);
+      usage.get(p.partCode).push({
+        productCode: p.productCode,
+        productName: nameOf.get(p.productCode) || '（製品マスタに無し）',
+        quantity: Number(p.quantity) || 0
+      });
+    }
+    for (const list of usage.values()) list.sort((a, b) => String(a.productCode).localeCompare(String(b.productCode)));
+    this._partUsage = usage;
+  }
+
+  /** 部品番号の横に出す「🔗 ○製品」ボタン */
+  _partUsageButton(partCode, productCode) {
+    const n = this._partUsage?.get(partCode)?.length || 0;
+    if (n === 0) return '';
+    const esc = (t) => this._escNote(t);
+    return `<button class="part-usage-btn ${n > 1 ? 'shared' : ''}" type="button"
+      data-part-code="${esc(partCode)}" data-product-code="${esc(productCode || '')}"
+      onclick="event.stopPropagation(); uiManager.showPartUsage(this)"
+      title="この部品を使っている製品を表示">🔗 ${n}製品</button>`;
+  }
+
+  /** この部品を使っている製品の一覧を、ボタンの近くに出す */
+  showPartUsage(btn) {
+    const partCode = btn.dataset.partCode;
+    const current = btn.dataset.productCode;
+    const list = this._partUsage?.get(partCode) || [];
+    const esc = (t) => this._escNote(t);
+    const screen = btn.closest('#inventory-screen') ? 'inventory' : 'parts';
+
+    // 同じボタンをもう一度押したら閉じる
+    const open = document.getElementById('part-usage-popover');
+    if (open) {
+      const same = open.dataset.partCode === partCode && open.dataset.productCode === current;
+      open.remove();
+      if (same) return;
+    }
+
+    const others = list.filter(u => u.productCode !== current);
+    const pop = document.createElement('div');
+    pop.id = 'part-usage-popover';
+    pop.className = 'part-usage-popover';
+    pop.dataset.partCode = partCode;
+    pop.dataset.productCode = current;
+    pop.innerHTML = `
+      <div class="part-usage-head">
+        <strong>${esc(partCode)}</strong> を使っている製品（${list.length}製品）
+        <button class="part-usage-close" type="button" title="閉じる">✕</button>
+      </div>
+      ${others.length === 0 ? '<div class="part-usage-empty">ほかの製品では使われていません</div>' : ''}
+      <table class="part-usage-table">
+        <thead><tr><th>製品番号</th><th>製品名</th><th>構成数</th></tr></thead>
+        <tbody>
+          ${list.map(u => `
+            <tr class="${u.productCode === current ? 'current' : ''}" data-product-code="${esc(u.productCode)}"
+              title="${u.productCode === current ? '今見ている製品' : 'クリックでこの製品を開く'}">
+              <td>${esc(u.productCode)}${u.productCode === current ? ' <span class="part-usage-here">この製品</span>' : ''}</td>
+              <td>${esc(u.productName)}</td>
+              <td class="num">${u.quantity.toLocaleString('ja-JP')}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`;
+    document.body.appendChild(pop);
+
+    // ボタンの下（はみ出すなら上）に出す
+    const r = btn.getBoundingClientRect();
+    const w = pop.offsetWidth, h = pop.offsetHeight;
+    let left = Math.min(r.left + window.scrollX, window.scrollX + document.documentElement.clientWidth - w - 8);
+    let top = r.bottom + window.scrollY + 4;
+    if (r.bottom + h + 8 > window.innerHeight && r.top - h - 4 > 0) top = r.top + window.scrollY - h - 4;
+    pop.style.left = `${Math.max(window.scrollX + 8, left)}px`;
+    pop.style.top = `${top}px`;
+
+    const close = () => {
+      pop.remove();
+      document.removeEventListener('mousedown', onOutside, true);
+      document.removeEventListener('keydown', onKey, true);
+    };
+    const onOutside = (e) => { if (!pop.contains(e.target) && e.target !== btn) close(); };
+    const onKey = (e) => { if (e.key === 'Escape') close(); };
+    setTimeout(() => {
+      document.addEventListener('mousedown', onOutside, true);
+      document.addEventListener('keydown', onKey, true);
+    }, 0);
+    pop.querySelector('.part-usage-close').addEventListener('click', close);
+    pop.querySelectorAll('tbody tr:not(.current)').forEach(tr => {
+      tr.addEventListener('click', () => {
+        close();
+        window.searchManager?.navigateToProduct(tr.dataset.productCode, screen);
+      });
+    });
   }
 
   /**
@@ -415,6 +519,7 @@ class UIManager {
 
     // 後で参照できるよう保存
     this._inventoryData = productList;
+    this._buildPartUsage(await this.db.getAll('parts'), products);
     if (!this._expandedProducts) this._expandedProducts = new Set();
 
     const accordionHTML = productList.length > 0
@@ -535,6 +640,7 @@ class UIManager {
    * @returns {string} テーブルHTML
    */
   _renderInventoryTable(items) {
+    const productCode = items[0]?.productCode;
     return `
       <div class="table-container" style="padding: 0 16px 16px;">
         <table class="data-table">
@@ -554,7 +660,7 @@ class UIManager {
               const orderRemainingClass = i.orderRemaining < 0 ? 'text-danger' : '';
               return `
                 <tr>
-                  <td>${i.partCode}</td>
+                  <td>${i.partCode} ${this._partUsageButton(i.partCode, i.productCode || productCode)}</td>
                   <td>${i.partName}</td>
                   <td>
                     <input
