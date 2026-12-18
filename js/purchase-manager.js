@@ -259,7 +259,7 @@ class PurchaseManager {
                 ops.push({ op: 'put', store: 'inventory', data: { partCode: line.partCode, currentStock: next, updatedAt: now } });
                 const h = new StockHistory(line.partCode, '入荷', amount, prev, next,
                     `発注の到着: ${order.vendorName || ''} ${line.itemName || ''}`.trim(), '').toObject();
-                h.createdBy = userName || 'システム';
+                if (userName) h.createdBy = userName;   // 無ければサインイン中の人（StockHistory の既定）
                 ops.push({ op: 'add', store: 'stockHistory', data: h });
                 added.push({ partCode: line.partCode, amount });
             }

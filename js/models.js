@@ -197,7 +197,21 @@ class StockHistory {
         this.reason = reason || '';
         this.relatedProcess = relatedProcess;
         this.createdAt = Date.now();
-        this.createdBy = 'システム'; // 将来拡張用
+        // 入力者 = サインイン中の人（直接編集・工程完了・入荷・出荷による減算など、すべての履歴で共通）
+        this.createdBy = StockHistory.currentUserName();
+    }
+
+    /**
+     * サインイン中の人の名前（SharePoint 版は Microsoft 365 のアカウント名）
+     * 名前が取れないとき（サーバーPC版など）は「システム」
+     */
+    static currentUserName() {
+        try {
+            const name = typeof db !== 'undefined' ? String(db.userName || '').trim() : '';
+            return name || 'システム';
+        } catch {
+            return 'システム';
+        }
     }
 
     /**
