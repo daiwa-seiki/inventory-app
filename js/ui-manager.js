@@ -2120,8 +2120,15 @@ class UIManager {
       input.value = before;
     }
     const html = td.innerHTML;
+
+    // 入力欄にしても列の幅・行の高さが変わらないよう、今の大きさで固定する
+    const unfreeze = this._freezeTableSize(td);
+    const cs = getComputedStyle(td);
+    const innerH = td.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+    input.style.height = `${Math.max(18, innerH)}px`;
+    input.style.fontSize = cs.fontSize;   // 縮小表示中の文字の大きさもそのまま
+
     td.classList.add('ship-cell-editing');
-    td.style.fontSize = '';
     td.textContent = '';
     td.appendChild(input);
     input.focus();
@@ -2131,6 +2138,7 @@ class UIManager {
     const restore = () => {
       td.classList.remove('ship-cell-editing');
       td.innerHTML = html;
+      unfreeze();
       this.fitShipmentCells(td.parentElement);
     };
     const finish = async (save) => {
@@ -2280,6 +2288,27 @@ class UIManager {
     ops.unshift({ op: 'put', store: 'shipmentHistory', data: { ...h, orderNo: newNo, applied, updatedAt: at } });
     await this.db.batch(ops);
     return `発注番号を ${newNo} にしました` + (notes.length ? `（${notes.join('・')}）` : '');
+  }
+
+  /**
+   * 表の列幅とセルの行の高さを、今の大きさで固定する（セルを入力欄にしても表が動かないように）
+   * @returns {Function} 行の高さの固定を解く関数
+   */
+  _freezeTableSize(td) {
+    const table = td.closest('table');
+    const row = td.parentElement;
+    const headCells = [...(table?.tHead?.rows[0]?.cells || [])];
+    const saved = { rowHeight: row.style.height };
+    if (table && headCells.length && table.style.tableLayout !== 'fixed') {
+      const widths = headCells.map(c => c.getBoundingClientRect().width);
+      headCells.forEach((c, i) => { c.style.width = `${widths[i]}px`; });
+      table.style.tableLayout = 'fixed';
+    }
+    row.style.height = `${row.getBoundingClientRect().height}px`;
+    // 列幅は固定したままにする（元に戻すとブラウザの計算し直しで数px動くため。保存すると表は作り直される）
+    return () => {
+      row.style.height = saved.rowHeight;
+    };
   }
 
   /** 出荷予定の残数・希望納期を保存（「編集」と同じく、発注数量 = 出荷済数 + 残数） */
