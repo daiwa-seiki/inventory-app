@@ -2082,6 +2082,164 @@ class UIManager {
    *  Alt+Enter / Shift+Enter       … 改行
    *  Esc                           … 入力を取り消して元に戻す
    */
+  // ─────────────────────────────────────────────
+  // 出荷予定の残数・希望納期、出荷履歴の出荷数を、セルで直接編集する
+  //  クリックで入力欄 → Enter・欄の外で保存／Esc で取り消し
+  // ─────────────────────────────────────────────
+
+  async editShipmentCell(td) {
+    if (td.querySelector('input')) return;   // 入力中
+    const id = td.dataset.id;
+    const field = td.dataset.field;
+    const isHistory = field === 'hqty';
+    const rec = await this.db.get(isHistory ? 'shipmentHistory' : 'shipmentSchedules', id);
+    if (!rec) return;
+
+    if (field === 'qty' && rec.status && rec.status !== '有効') {
+      this.showAlert(`${rec.status}の出荷予定の残数は変えられません（必要なら「編集」で状態を確認してください）`, 'error');
+      return;
+    }
+
+    const before = field === 'date' ? (rec.shipmentDate || '') : (Number(rec.shipmentQuantity) || 0);
+    const input = document.createElement('input');
+    input.className = 'ship-cell-input';
+    if (field === 'date') {
+      input.type = 'date';
+      input.value = before;
+    } else {
+      input.type = 'number';
+      input.min = '0';
+      input.step = '1';
+      input.inputMode = 'numeric';
+      input.value = before;
+    }
+    const html = td.innerHTML;
+    td.classList.add('ship-cell-editing');
+    td.style.fontSize = '';
+    td.textContent = '';
+    td.appendChild(input);
+    input.focus();
+    if (input.type === 'number') input.select();
+
+    let done = false;
+    const restore = () => {
+      td.classList.remove('ship-cell-editing');
+      td.innerHTML = html;
+      this.fitShipmentCells(td.parentElement);
+    };
+    const finish = async (save) => {
+      if (done) return;
+      done = true;
+      const raw = input.value.trim();
+      if (!save) { restore(); return; }
+
+      let value;
+      if (field === 'date') {
+        value = raw;
+        if (!value) { this.showAlert('希望納期を入力してください', 'error'); restore(); return; }
+      } else {
+        value = Number(raw);
+        if (raw === '' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
+          this.showAlert('0以上の整数を入力してください', 'error');
+          restore();
+          return;
+        }
+      }
+      if (value === before) { restore(); return; }
+
+      input.disabled = true;
+      try {
+        const msg = isHistory
+          ? await this._saveHistoryQty(id, value)
+          : await this._saveScheduleCell(id, field, value);
+        this.showAlert(msg, 'success');
+      } catch (error) {
+        console.error('出荷記録の保存に失敗:', error);
+        this.showAlert('保存に失敗しました: ' + error.message, 'danger');
+      }
+      // 並び順・合計・注残在庫が変わるので表を作り直す
+      if (isHistory) await this.loadShipmentHistory(this._historyFilters || {});
+      else await this.loadShipmentSchedule(this._scheduleFilters || {});
+    };
+
+    input.addEventListener('click', e => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+      else if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    });
+    input.addEventListener('blur', () => finish(true));
+  }
+
+  /** 出荷予定の残数・希望納期を保存（「編集」と同じく、発注数量 = 出荷済数 + 残数） */
+  async _saveScheduleCell(id, field, value) {
+    const latest = await this.db.get('shipmentSchedules', id);
+    if (!latest) throw new Error('出荷予定が見つかりません');
+    const s = { ...latest, updatedAt: Date.now() };
+    if (field === 'date') {
+      s.shipmentDate = value;
+      await this.db.put('shipmentSchedules', s);
+      return `希望納期を ${value} にしました`;
+    }
+    s.shippedQty = Number(latest.shippedQty) || 0;
+    s.orderQty = s.shippedQty + value;
+    OrderManager.recalc(s);
+    await this.db.put('shipmentSchedules', s);
+    return `残数を ${value} にしました`;
+  }
+
+  /**
+   * 出荷履歴の出荷数を保存
+   * 取込のときと同じく、差の分だけ「つながっている出荷予定の出荷済数」と「部品の現在庫」も直す
+   */
+  async _saveHistoryQty(id, value) {
+    const h = await this.db.get('shipmentHistory', id);
+    if (!h) throw new Error('出荷履歴が見つかりません');
+    const prev = Number(h.shipmentQuantity) || 0;
+    const delta = value - prev;
+    const ops = [{ op: 'put', store: 'shipmentHistory', data: { ...h, shipmentQuantity: value, updatedAt: Date.now() } }];
+    const notes = [];
+    const label = `製品出荷履歴の修正: ${h.productCode} ${h.orderNo || ''} 出荷数 ${prev}→${value}`.replace(/\s+/g, ' ');
+
+    // 出荷予定（反映済みのとき）
+    if (h.applied !== false && h.orderNo) {
+      const sid = OrderManager.normalizeOrderNo(h.orderNo);
+      const s0 = sid && await this.db.get('shipmentSchedules', sid);
+      if (s0) {
+        const s = { ...s0, updatedAt: Date.now() };
+        s.shippedQty = Math.max(0, (Number(s0.shippedQty) || 0) + delta);
+        const remain = Math.max(0, (Number(s.orderQty) || 0) - s.shippedQty);
+        // EDI に対応していない取引先: 残が0なら完了、残があれば有効（EDI の取引先は状態を変えない）
+        if (!OrderManager.isEdiCustomer(s) && s.status !== '取消') {
+          s.status = remain === 0 ? '完了' : '有効';
+        }
+        OrderManager.recalc(s);
+        ops.push({ op: 'put', store: 'shipmentSchedules', data: s });
+        ops.push({
+          op: 'put', store: 'ediLog', data: {
+            id: `EDI_${Date.now()}_H0001`, importedAt: Date.now(), fileName: '出荷履歴の修正', orderNo: sid,
+            kubun: '出荷', result: '出荷済数を更新',
+            content: `出荷履歴の出荷数 ${prev}→${value} に合わせ、出荷済 ${s0.shippedQty || 0}→${s.shippedQty}` +
+              (s.status !== s0.status ? `（${s0.status}→${s.status}）` : ''),
+            productCode: s.productCode, productName: s.productName, mjsDone: true
+          }
+        });
+        notes.push(`出荷予定の出荷済数も ${s0.shippedQty || 0}→${s.shippedQty}`);
+      }
+    }
+
+    // 部品の現在庫（取込のときに減らしていたものだけ）
+    if (h.stockDeducted) {
+      const adj = await excelManager.buildShipmentStockAdjustOps(h, delta, label);
+      ops.push(...adj.ops);
+      if (adj.noBom) notes.push('部品構成が未登録のため現在庫は直していません');
+      else notes.push(`部品の現在庫も ${delta > 0 ? '減らしました' : '戻しました'}`);
+    }
+
+    await this.db.batch(ops);
+    return `出荷数を ${prev}→${value} にしました` + (notes.length ? `（${notes.join('・')}）` : '');
+  }
+
   async editShipmentNote(td) {
     if (td.querySelector('textarea')) return;   // 入力中
     const id = td.dataset.id;
@@ -2442,11 +2600,14 @@ class UIManager {
                 <td>${s.productCode}</td>
                 <td><a href="#" class="jump-inventory" data-product-code="${s.productCode}"
                        title="在庫管理タブでこの製品の部品を表示">${s.productName}</a></td>
-                <td title="${s.orderQty !== undefined ? `発注 ${s.orderQty} / 出荷済 ${s.shippedQty || 0}` : ''}">
+                <td class="ship-edit-cell" data-id="${this._escNote(s.id)}" data-field="qty"
+                    onclick="uiManager.editShipmentCell(this)"
+                    title="クリックして残数を入力${s.orderQty !== undefined ? `（発注 ${s.orderQty} / 出荷済 ${s.shippedQty || 0}）` : ''}">
                   <b>${(Number(s.shipmentQuantity) || 0).toLocaleString('ja-JP')}</b>
                   ${s.orderQty !== undefined && (s.shippedQty || 0) > 0 ? `<span style="color: var(--text-muted); font-size: 0.85em;">（発注 ${s.orderQty}・済 ${s.shippedQty}）</span>` : ''}
                 </td>
-                <td>${s.shipmentDate || '-'}</td>
+                <td class="ship-edit-cell" data-id="${this._escNote(s.id)}" data-field="date"
+                    onclick="uiManager.editShipmentCell(this)" title="クリックして希望納期を入力">${s.shipmentDate || '-'}</td>
                 <td>${cur === 'all' ? `<span class="ship-customer-badge">${this._escNote(customerName(s))}</span> ` : ''}${s.deliveryTo || (cur === 'all' ? '' : '-')}</td>
                 <td class="ship-note-cell" data-id="${this._escNote(s.id)}" title="クリックして備考を入力"
                     onclick="uiManager.editShipmentNote(this)">${this._escNote(this._noteOneLine(s.note))}</td>
@@ -2797,7 +2958,8 @@ ${sections}
                 <td>${cur === 'all' ? `<span class="ship-customer-badge">${this._escNote(customerName(r))}</span> ` : ''}${r.orderNo || '-'}</td>
                 <td>${r.productCode}</td>
                 <td>${r.productName}</td>
-                <td>${r.shipmentQuantity.toLocaleString('ja-JP')}</td>
+                <td class="ship-edit-cell" data-id="${this._escNote(r.id)}" data-field="hqty"
+                    onclick="uiManager.editShipmentCell(this)" title="クリックして出荷数を入力">${r.shipmentQuantity.toLocaleString('ja-JP')}</td>
                 <td>${r.shipmentDate}</td>
                 <td style="color: var(--text-muted); font-size: 0.85rem;">${ModelUtils.formatDateTime(r.importedAt)}</td>`, filters,
             '<tr><td colspan="6" style="text-align: center; color: #888;">出荷履歴はありません。CSVをインポートしてください。</td></tr>')}

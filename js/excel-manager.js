@@ -926,6 +926,48 @@ class ExcelManager {
     }
 
     /**
+     * 出荷履歴の出荷数を直したとき、差の分だけ部品の現在庫を直す操作（db.batch 用）を作る
+     * 出荷数を増やした → 構成数 × 増えた数 だけ減らす（下限0）／ 減らした → その分を戻す
+     * @param {object} record - 出荷履歴（productCode など）
+     * @param {number} delta  - 出荷数の差（新しい数 − 前の数）
+     * @param {string} reasonHead - 在庫履歴の理由の先頭
+     * @returns {Promise<{ops: Array, noBom: boolean}>}
+     */
+    async buildShipmentStockAdjustOps(record, delta, reasonHead) {
+        const out = { ops: [], noBom: false };
+        if (!delta) return out;
+        const [allParts, allInventory] = await Promise.all([
+            this.db.getAll('parts'),
+            this.db.getAll('inventory')
+        ]);
+        const parts = allParts.filter(p => p.productCode === record.productCode && (Number(p.quantity) || 0) > 0);
+        if (parts.length === 0) { out.noBom = true; return out; }
+        const inventoryMap = new Map(allInventory.map(i => [i.partCode, i]));
+
+        // 同じ部品が1つの製品に複数行あれば合計
+        const byPart = new Map();
+        for (const p of parts) {
+            const e = byPart.get(p.partCode) || { amount: 0, process: p.process || '' };
+            e.amount += (Number(p.quantity) || 0) * delta;
+            byPart.set(p.partCode, e);
+        }
+        const timestamp = Date.now();
+        for (const [partCode, e] of byPart) {
+            const inv = inventoryMap.get(partCode);
+            const before = Number(inv?.currentStock) || 0;
+            const after = Math.max(0, before - e.amount);   // e.amount < 0 なら戻す
+            const clamped = before - e.amount < 0;
+            out.ops.push({ op: 'put', store: 'inventory', data: { ...(inv || {}), partCode, currentStock: after, updatedAt: timestamp } });
+            const history = new StockHistory(partCode, '出荷', after - before, before, after,
+                `${reasonHead}（${e.amount > 0 ? '必要' : '戻し'} ${Math.abs(e.amount)}）` +
+                (clamped ? ` ※在庫不足のため0で止めました（不足 ${e.amount - before}）` : ''),
+                e.process);
+            out.ops.push({ op: 'add', store: 'stockHistory', data: history.toObject() });
+        }
+        return out;
+    }
+
+    /**
      * 出荷履歴の分だけ部品の現在庫を減らす操作（db.batch 用）を作る
      * 減らす数 = 構成数 × 出荷数（同じ部品が複数の製品・複数行に出てくる場合は合計）
      * 在庫の下限は0（足りない分は0で止め、在庫履歴に書いておく）

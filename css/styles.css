@@ -1330,3 +1330,25 @@ body {
     background: var(--bg-hover);
     font-size: 0.75rem;
 }
+
+/* 製品出荷記録: セルの直接編集（残数・希望納期・出荷数） */
+.ship-edit-cell {
+    cursor: text;
+}
+.ship-edit-cell:hover {
+    outline: 1px dashed var(--primary);
+    outline-offset: -3px;
+}
+.ship-cell-editing {
+    padding: 2px 4px !important;
+}
+.ship-cell-input {
+    width: 100%;
+    min-width: 90px;
+    padding: 4px 6px;
+    border: 2px solid var(--primary);
+    border-radius: 4px;
+    background: var(--bg-primary, #fff);
+    color: var(--text-primary);
+    font: inherit;
+}
