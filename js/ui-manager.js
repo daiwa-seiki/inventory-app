@@ -868,6 +868,7 @@ class UIManager {
                   <th>変更前</th>
                   <th>変更後</th>
                   <th>理由</th>
+                  <th>入力者</th>
                 </tr>
               </thead>
               <tbody>
@@ -883,6 +884,7 @@ class UIManager {
                     <td class="number-display">${ModelUtils.formatNumber(h.previousStock)}</td>
                     <td class="number-display">${ModelUtils.formatNumber(h.newStock)}</td>
                     <td>${h.reason}</td>
+                    <td>${this._escNote(h.createdBy || '-')}</td>
                   </tr>
                 `).join('')}
               </tbody>
