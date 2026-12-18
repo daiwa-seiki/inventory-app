@@ -670,7 +670,7 @@ class UIManager {
                       value="${i.currentStock}"
                       data-part-code="${i.partCode}"
                       data-current-stock="${i.currentStock}"
-                      onkeydown="if(event.key === 'Enter') { event.target.blur(); uiManager.handleStockInput(event); }"
+                      onkeydown="if(event.key === 'Enter' && !event.isComposing) { event.preventDefault(); event.target.blur(); }"
                       onblur="uiManager.handleStockInput(event)"
                     />
                   </td>
@@ -1137,17 +1137,32 @@ class UIManager {
    * 在庫数の直接入力ハンドラー
    * @param {Event} event - イベントオブジェクト
    */
+  /**
+   * 在庫数の直接入力（欄から外れたときに1回だけ保存する。Enter は欄から外すだけ）
+   * 同じ欄で保存中にもう一度呼ばれても、重ねて保存しない（履歴が2行になるのを防ぐ）
+   */
   async handleStockInput(event) {
     const input = event.target;
+    if (input.dataset.saving === '1') return;
     const partCode = input.dataset.partCode;
     const currentStock = parseFloat(input.dataset.currentStock);
     const newStock = parseFloat(input.value);
 
-    // 値が変わっていない場合は何もしない
-    if (newStock === currentStock) {
+    // 値が変わっていない・数値でない場合は何もしない
+    if (isNaN(newStock) || newStock === currentStock) {
+      if (isNaN(newStock)) input.value = currentStock;
       return;
     }
 
+    input.dataset.saving = '1';
+    try {
+      await this._saveStockInput(input, partCode, currentStock, newStock);
+    } finally {
+      delete input.dataset.saving;
+    }
+  }
+
+  async _saveStockInput(input, partCode, currentStock, newStock) {
     // 変更理由を入力してもらう
     // 在庫変更理由を入力（任意）
     const reason = prompt('在庫変更の理由を入力してください（任意）\n（例：入荷、出荷、不良品廃棄など）');
