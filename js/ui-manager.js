@@ -1784,6 +1784,10 @@ class UIManager {
           style="padding: 10px 24px; border: none; background: none; cursor: pointer; font-size: 0.95rem; font-weight: ${this._shipmentSubTab === 'edilog' ? '700' : '400'}; color: ${this._shipmentSubTab === 'edilog' ? 'var(--primary)' : 'var(--text-muted)'}; border-bottom: ${this._shipmentSubTab === 'edilog' ? '2px solid var(--primary)' : '2px solid transparent'}; margin-bottom: -2px;">
           📝 EDI反映履歴
         </button>
+        <button id="subtab-changelog" class="subtab-btn ${this._shipmentSubTab === 'changelog' ? 'subtab-active' : ''}"
+          style="padding: 10px 24px; border: none; background: none; cursor: pointer; font-size: 0.95rem; font-weight: ${this._shipmentSubTab === 'changelog' ? '700' : '400'}; color: ${this._shipmentSubTab === 'changelog' ? 'var(--primary)' : 'var(--text-muted)'}; border-bottom: ${this._shipmentSubTab === 'changelog' ? '2px solid var(--primary)' : '2px solid transparent'}; margin-bottom: -2px;">
+          ✏️ 変更履歴
+        </button>
       </div>
       <div id="shipment-subtab-content"></div>
     `;
@@ -1800,11 +1804,17 @@ class UIManager {
       this._shipmentSubTab = 'edilog';
       this.loadShipment();
     });
+    document.getElementById('subtab-changelog')?.addEventListener('click', () => {
+      this._shipmentSubTab = 'changelog';
+      this.loadShipment();
+    });
 
     if (this._shipmentSubTab === 'schedule') {
       await this.loadShipmentSchedule();
     } else if (this._shipmentSubTab === 'edilog') {
       await this.loadEdiLog();
+    } else if (this._shipmentSubTab === 'changelog') {
+      await this.loadShipmentChangeLog();
     } else {
       await this.loadShipmentHistory();
     }
@@ -2191,6 +2201,34 @@ class UIManager {
   }
 
   /**
+   * 出荷記録の変更履歴（手動で変えた記録）を書く操作（db.batch 用）
+   * @param {'出荷予定'|'出荷履歴'} target
+   * @param {object} rec - 変えた出荷予定・出荷履歴（発注番号・製品の表示用）
+   * @param {string} action - 変えた項目（「残数」など）か、「追加」「削除」
+   * @param {*} before / after - 変える前・後（無ければ空）
+   * @param {string} [detail] - 連動して変わったこと（出荷済数・在庫など）
+   */
+  _changeLogOp(target, rec, action, before, after, detail = '') {
+    const at = Date.now();
+    this._chgSeq = ((this._chgSeq || 0) + 1) % 10000;
+    return {
+      op: 'put', store: 'shipmentChangeLog', data: {
+        id: `CHG_${at}_${String(this._chgSeq).padStart(4, '0')}`,
+        at,
+        user: StockHistory.currentUserName(),
+        target,
+        orderNo: rec?.orderNo || '',
+        productCode: rec?.productCode || '',
+        productName: rec?.productName || '',
+        action,
+        before: before ?? '',
+        after: after ?? '',
+        detail
+      }
+    };
+  }
+
+  /**
    * 出荷予定の発注番号を保存
    * 発注番号が出荷予定のキーなので、新しい番号のキーに付け替える（同じ番号の出荷予定が既にあれば保存しない）。
    * 新しい番号の出荷履歴が先に取り込まれていれば（未反映のもの）、その出荷数を差し引く
@@ -2206,14 +2244,8 @@ class UIManager {
     const ops = [];
     if (newNo !== id) ops.push({ op: 'delete', store: 'shipmentSchedules', key: id });
     ops.push({ op: 'put', store: 'shipmentSchedules', data: s }, ...extra);
-    ops.push({
-      op: 'put', store: 'ediLog', data: {
-        id: `EDI_${Date.now()}_N0001`, importedAt: Date.now(), fileName: '出荷予定の修正', orderNo: newNo,
-        kubun: '修正', result: '発注番号を変更',
-        content: `発注番号 ${old.orderNo || '（なし）'} → ${newNo}` + (applied ? `（出荷履歴 ${applied}件を反映、残 ${s.shipmentQuantity}）` : ''),
-        productCode: s.productCode, productName: s.productName, mjsDone: true
-      }
-    });
+    ops.push(this._changeLogOp('出荷予定', s, '発注番号', old.orderNo || '（なし）', newNo,
+      applied ? `出荷履歴にある出荷 ${applied}件を差し引き、残 ${s.shipmentQuantity}` : ''));
     await this.db.batch(ops);
     return `発注番号を ${newNo} にしました` + (applied ? `（出荷履歴にある出荷 ${applied}件を差し引き、残 ${s.shipmentQuantity}）` : '');
   }
@@ -2222,7 +2254,10 @@ class UIManager {
   async _saveHistoryDate(id, value) {
     const h = await this.db.get('shipmentHistory', id);
     if (!h) throw new Error('出荷履歴が見つかりません');
-    await this.db.put('shipmentHistory', { ...h, shipmentDate: value, updatedAt: Date.now() });
+    await this.db.batch([
+      { op: 'put', store: 'shipmentHistory', data: { ...h, shipmentDate: value, updatedAt: Date.now() } },
+      this._changeLogOp('出荷履歴', h, '出荷日', h.shipmentDate || '', value)
+    ]);
     return `出荷日を ${value} にしました`;
   }
 
@@ -2241,14 +2276,7 @@ class UIManager {
     const at = Date.now();
     const ops = [];
     const notes = [];
-    let logN = 0;
-    const log = (orderNo, s, content) => ops.push({
-      op: 'put', store: 'ediLog', data: {
-        id: `EDI_${at}_O${String(++logN).padStart(4, '0')}`, importedAt: at, fileName: '出荷履歴の修正', orderNo,
-        kubun: '出荷', result: '出荷済数を更新', content,
-        productCode: s.productCode, productName: s.productName, mjsDone: true
-      }
-    });
+    // 連動して変わった出荷予定は notes にまとめ、変更履歴の「連動」に書く
 
     // 前の番号の出荷予定から出荷数を戻す
     if (h.applied !== false && oldNo && qty > 0) {
@@ -2260,9 +2288,7 @@ class UIManager {
         if (!OrderManager.isEdiCustomer(s) && s.status !== '取消') s.status = remain === 0 ? '完了' : '有効';
         OrderManager.recalc(s);
         ops.push({ op: 'put', store: 'shipmentSchedules', data: s });
-        log(oldNo, s, `出荷履歴の発注番号を ${newNo} に変更したため、出荷 ${qty}個を戻す 出荷済 ${s0.shippedQty || 0}→${s.shippedQty}` +
-          (s.status !== s0.status ? `（${s0.status}→${s.status}）` : ''));
-        notes.push(`${oldNo} の出荷済数を ${s0.shippedQty || 0}→${s.shippedQty}`);
+        notes.push(`${oldNo} の出荷済数を ${s0.shippedQty || 0}→${s.shippedQty}` + (s.status !== s0.status ? `（${s0.status}→${s.status}）` : ''));
       }
     }
 
@@ -2277,15 +2303,14 @@ class UIManager {
       else if (!OrderManager.isEdiCustomer(s) && s.status === '完了' && remain > 0) s.status = '有効';
       OrderManager.recalc(s);
       ops.push({ op: 'put', store: 'shipmentSchedules', data: s });
-      log(newNo, s, `出荷履歴の発注番号を ${oldNo || '（なし）'} から変更したため、出荷 ${qty}個を反映 出荷済 ${s1.shippedQty || 0}→${s.shippedQty}` +
-        (s.status !== s1.status ? `（${s1.status}→${s.status}）` : ''));
-      notes.push(`${newNo} の出荷済数を ${s1.shippedQty || 0}→${s.shippedQty}`);
+      notes.push(`${newNo} の出荷済数を ${s1.shippedQty || 0}→${s.shippedQty}` + (s.status !== s1.status ? `（${s1.status}→${s.status}）` : ''));
       applied = true;
     } else if (qty > 0) {
       notes.push(`${newNo} の出荷予定は無いので、出荷予定が来たら反映します`);
     }
 
     ops.unshift({ op: 'put', store: 'shipmentHistory', data: { ...h, orderNo: newNo, applied, updatedAt: at } });
+    ops.push(this._changeLogOp('出荷履歴', { ...h, orderNo: newNo }, '発注番号', oldNo || '（なし）', newNo, notes.join('・')));
     await this.db.batch(ops);
     return `発注番号を ${newNo} にしました` + (notes.length ? `（${notes.join('・')}）` : '');
   }
@@ -2318,13 +2343,20 @@ class UIManager {
     const s = { ...latest, updatedAt: Date.now() };
     if (field === 'date') {
       s.shipmentDate = value;
-      await this.db.put('shipmentSchedules', s);
+      await this.db.batch([
+        { op: 'put', store: 'shipmentSchedules', data: s },
+        this._changeLogOp('出荷予定', s, '希望納期', latest.shipmentDate || '', value)
+      ]);
       return `希望納期を ${value} にしました`;
     }
     s.shippedQty = Number(latest.shippedQty) || 0;
     s.orderQty = s.shippedQty + value;
     OrderManager.recalc(s);
-    await this.db.put('shipmentSchedules', s);
+    await this.db.batch([
+      { op: 'put', store: 'shipmentSchedules', data: s },
+      this._changeLogOp('出荷予定', s, '残数', Number(latest.shipmentQuantity) || 0, value,
+        `発注数量 ${latest.orderQty ?? '-'}→${s.orderQty}`)
+    ]);
     return `残数を ${value} にしました`;
   }
 
@@ -2355,16 +2387,7 @@ class UIManager {
         }
         OrderManager.recalc(s);
         ops.push({ op: 'put', store: 'shipmentSchedules', data: s });
-        ops.push({
-          op: 'put', store: 'ediLog', data: {
-            id: `EDI_${Date.now()}_H0001`, importedAt: Date.now(), fileName: '出荷履歴の修正', orderNo: sid,
-            kubun: '出荷', result: '出荷済数を更新',
-            content: `出荷履歴の出荷数 ${prev}→${value} に合わせ、出荷済 ${s0.shippedQty || 0}→${s.shippedQty}` +
-              (s.status !== s0.status ? `（${s0.status}→${s.status}）` : ''),
-            productCode: s.productCode, productName: s.productName, mjsDone: true
-          }
-        });
-        notes.push(`出荷予定の出荷済数も ${s0.shippedQty || 0}→${s.shippedQty}`);
+        notes.push(`出荷予定の出荷済数も ${s0.shippedQty || 0}→${s.shippedQty}` + (s.status !== s0.status ? `（${s0.status}→${s.status}）` : ''));
       }
     }
 
@@ -2376,6 +2399,7 @@ class UIManager {
       else notes.push(`部品の現在庫も ${delta > 0 ? '減らしました' : '戻しました'}`);
     }
 
+    ops.push(this._changeLogOp('出荷履歴', h, '出荷数', prev, value, notes.join('・')));
     await this.db.batch(ops);
     return `出荷数を ${prev}→${value} にしました` + (notes.length ? `（${notes.join('・')}）` : '');
   }
@@ -2416,9 +2440,13 @@ class UIManager {
         // 保存直前に最新の行を読み直し、備考だけを書き換える
         const latest = await this.db.get('shipmentSchedules', id);
         if (!latest) throw new Error('出荷予定が見つかりません');
+        const prevNote = latest.note || '';
         latest.note = value;
         latest.updatedAt = Date.now();
-        await this.db.put('shipmentSchedules', latest);
+        await this.db.batch([
+          { op: 'put', store: 'shipmentSchedules', data: latest },
+          this._changeLogOp('出荷予定', latest, '備考', prevNote, value)
+        ]);
         if (this._schedulePrintList) {
           const row = this._schedulePrintList.find(x => x.id === id);
           if (row) row.note = value;
@@ -3395,8 +3423,30 @@ ${sections}
       ({ ops: extraOps, applied: appliedHistory } = await orderManager.applyPendingHistoryTo(data));
     }
 
+    // 変更履歴（追加、または変えた項目ごと）
+    const logOps = [];
+    if (!existing) {
+      logOps.push(this._changeLogOp('出荷予定', data, '追加', '',
+        `${data.productName} 残${data.shipmentQuantity} 希望納期 ${data.shipmentDate}`,
+        appliedHistory > 0 ? `出荷履歴にある出荷 ${appliedHistory}件を差し引き` : ''));
+    } else {
+      const customers = await this._getShipmentCustomers();
+      const cname = (id) => this._customerLabel(customers.find(c => c.id === (id || 'edi')));
+      const fields = [
+        ['発注番号', existing.orderNo || '', data.orderNo || ''],
+        ['製品番号', existing.productCode, data.productCode],
+        ['製品名', existing.productName, data.productName],
+        ['残数', Number(existing.shipmentQuantity) || 0, Number(data.shipmentQuantity) || 0],
+        ['希望納期', existing.shipmentDate || '', data.shipmentDate || ''],
+        ['納品先', cname(existing.customerId), cname(data.customerId)]
+      ];
+      for (const [label, b, a] of fields) {
+        if (String(b) !== String(a)) logOps.push(this._changeLogOp('出荷予定', data, label, b, a));
+      }
+    }
+
     try {
-      await this.db.batch([{ op: 'put', store: 'shipmentSchedules', data }, ...extraOps]);
+      await this.db.batch([{ op: 'put', store: 'shipmentSchedules', data }, ...extraOps, ...logOps]);
       this.showAlert(this.currentShipmentId ? '出荷予定を更新しました'
         : appliedHistory > 0 ? `出荷予定を追加しました（出荷履歴にある出荷 ${appliedHistory}件を差し引き、残 ${data.shipmentQuantity}）`
         : '出荷予定を追加しました');
@@ -3417,7 +3467,12 @@ ${sections}
     }
 
     try {
-      await this.db.delete('shipmentSchedules', shipmentId);
+      const old = await this.db.get('shipmentSchedules', shipmentId);
+      await this.db.batch([
+        { op: 'delete', store: 'shipmentSchedules', key: shipmentId },
+        ...(old ? [this._changeLogOp('出荷予定', old, '削除',
+          `${old.productName} 残${old.shipmentQuantity} 希望納期 ${old.shipmentDate || '-'}${old.status && old.status !== '有効' ? `（${old.status}）` : ''}`, '')] : [])
+      ]);
       this.showAlert('出荷予定を削除しました');
       await this.loadShipment();
     } catch (error) {
@@ -3570,10 +3625,99 @@ ${sections}
       { op: 'put', store: 'shipmentSchedules', data: s },
       { op: 'put', store: 'ediLog', data: {
           id: `EDI_${at}_C0001`, importedAt: at, fileName: '画面で確認', orderNo: s.orderNo, kubun: '確認',
-          result: '要確認を解除', content: reason, productCode: s.productCode, productName: s.productName, mjsDone: true } }
+          result: '要確認を解除', content: reason, productCode: s.productCode, productName: s.productName, mjsDone: true } },
+      this._changeLogOp('出荷予定', s, '要確認を解除', reason, '')
     ]);
     this.showAlert(`${s.orderNo} を確認済みにしました`, 'success');
     await this.applyShipmentFilter(this._scheduleFilters || {});
+  }
+
+  /**
+   * 変更履歴サブ画面（出荷予定・出荷履歴を画面で手動変更した記録。EDI反映履歴とは別）
+   * @param {object} filters - { target, user, keyword }
+   */
+  async loadShipmentChangeLog(filters = {}) {
+    const container = document.getElementById('shipment-subtab-content');
+    const esc = (t) => this._escNote(t);
+    const all = (await this.db.getAll('shipmentChangeLog')).sort((a, b) => b.at - a.at);
+    const users = [...new Set(all.map(l => l.user).filter(Boolean))].sort();
+
+    let logs = all;
+    if (filters.target) logs = logs.filter(l => l.target === filters.target);
+    if (filters.user) logs = logs.filter(l => l.user === filters.user);
+    if (filters.keyword) {
+      logs = logs.filter(l => FuzzyMatch.hasAny(
+        [l.orderNo, l.productCode, l.productName, l.action, String(l.before), String(l.after), l.detail, l.user], filters.keyword));
+    }
+    const LIMIT = 500;
+    const shown = logs.slice(0, LIMIT);
+    const fmt = (v) => {
+      const t = String(v ?? '');
+      return t === '' ? '<span style="color: var(--text-muted);">（空）</span>' : esc(t).replace(/\n/g, '<br>');
+    };
+
+    container.innerHTML = `
+      <div class="ship-toolbar" style="flex-wrap: wrap; gap: var(--spacing-sm);">
+        <select id="chg-target" class="filter-dropdown" style="width: auto;">
+          <option value="">出荷予定・出荷履歴</option>
+          <option value="出荷予定" ${filters.target === '出荷予定' ? 'selected' : ''}>出荷予定</option>
+          <option value="出荷履歴" ${filters.target === '出荷履歴' ? 'selected' : ''}>出荷履歴</option>
+        </select>
+        <select id="chg-user" class="filter-dropdown" style="width: auto;">
+          <option value="">入力者: すべて</option>
+          ${users.map(u => `<option value="${esc(u)}" ${filters.user === u ? 'selected' : ''}>${esc(u)}</option>`).join('')}
+        </select>
+        <input type="search" id="chg-keyword" class="filter-dropdown" placeholder="発注番号・製品・項目・内容で絞込"
+          value="${esc(filters.keyword || '')}" style="width: 260px;" />
+        <span style="color: var(--text-secondary);">${logs.length.toLocaleString('ja-JP')}件${logs.length > LIMIT ? `（新しい ${LIMIT}件を表示）` : ''}</span>
+      </div>
+      <div class="form-hint" style="margin-bottom: var(--spacing-sm);">
+        出荷予定・出荷履歴を画面で変更・追加・削除した記録です（EDI・CSVの取込による変更は「EDI反映履歴」にあります）。
+      </div>
+      <div class="table-container">
+        <table class="data-table chg-table">
+          <thead>
+            <tr>
+              <th style="width: 140px;">日時</th>
+              <th>入力者</th>
+              <th>対象</th>
+              <th>発注番号</th>
+              <th>製品</th>
+              <th>項目</th>
+              <th>変更前</th>
+              <th>変更後</th>
+              <th>連動して変わったこと</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${shown.length === 0 ? '<tr><td colspan="9" style="text-align: center; color: #888;">変更履歴はありません</td></tr>' : shown.map(l => `
+              <tr>
+                <td style="white-space: nowrap; font-size: 0.85rem;">${ModelUtils.formatDateTime(l.at)}</td>
+                <td>${esc(l.user || '-')}</td>
+                <td>${esc(l.target)}</td>
+                <td>${esc(l.orderNo || '-')}</td>
+                <td>${esc(l.productCode)}<div style="color: var(--text-muted); font-size: 0.8rem;">${esc(l.productName)}</div></td>
+                <td><span class="chg-action ${l.action === '削除' ? 'chg-del' : l.action === '追加' ? 'chg-add' : ''}">${esc(l.action)}</span></td>
+                <td>${l.action === '追加' ? '' : fmt(l.before)}</td>
+                <td>${l.action === '削除' ? '' : fmt(l.after)}</td>
+                <td style="font-size: 0.85rem; color: var(--text-secondary);">${esc(l.detail || '')}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>`;
+
+    document.getElementById('chg-target')?.addEventListener('change', (e) => this.loadShipmentChangeLog({ ...filters, target: e.target.value || undefined }));
+    document.getElementById('chg-user')?.addEventListener('change', (e) => this.loadShipmentChangeLog({ ...filters, user: e.target.value || undefined }));
+    const kw = document.getElementById('chg-keyword');
+    let t;
+    kw?.addEventListener('input', () => {
+      clearTimeout(t);
+      t = setTimeout(async () => {
+        await this.loadShipmentChangeLog({ ...filters, keyword: kw.value.trim() || undefined });
+        const k = document.getElementById('chg-keyword');
+        if (k) { k.focus(); k.setSelectionRange(k.value.length, k.value.length); }
+      }, 300);
+    });
   }
 
   /** EDI取込ボタン */

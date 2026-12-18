@@ -28,6 +28,8 @@ const DB_STORE_DEFS = {
     purchaseItems:     { keyPath: 'id',           indexes: { name: 'name', kind: 'kind' } },
     purchaseOrders:    { keyPath: 'id',           indexes: { orderDate: 'orderDate', status: 'status', vendorName: 'vendorName' } },
     ediLog:            { keyPath: 'id',           indexes: { orderNo: 'orderNo', importedAt: 'importedAt' } },
+    // 出荷予定・出荷履歴を画面で手動変更した記録（EDI反映履歴とは別）
+    shipmentChangeLog: { keyPath: 'id',           indexes: { orderNo: 'orderNo', at: 'at' } },
     appSettings:       { keyPath: 'key',          indexes: {} }
 };
 

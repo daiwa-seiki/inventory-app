@@ -1365,3 +1365,24 @@ body {
 .ship-cell-input[type="number"]::-webkit-inner-spin-button {
     margin: 0;
 }
+
+/* 出荷記録の変更履歴 */
+.chg-action {
+    display: inline-block;
+    padding: 0 6px;
+    border-radius: 4px;
+    background: var(--bg-hover);
+    white-space: nowrap;
+}
+.chg-action.chg-add {
+    background: rgba(34, 197, 94, 0.2);
+}
+.chg-action.chg-del {
+    background: rgba(239, 68, 68, 0.2);
+}
+/* 日時・入力者・対象・発注番号・項目は1行で */
+.chg-table th,
+.chg-table td:nth-child(-n+4),
+.chg-table td:nth-child(6) {
+    white-space: nowrap;
+}
