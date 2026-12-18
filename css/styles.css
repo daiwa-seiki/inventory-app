@@ -1246,3 +1246,87 @@ body {
     margin-top: 2px;
     margin-right: 6px;
 }
+
+/* この部品を使っている製品（構成表の逆引き） */
+.part-usage-btn {
+    margin-left: 6px;
+    padding: 1px 8px;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 0.75rem;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.part-usage-btn.shared {
+    border-color: var(--primary);
+    color: var(--primary);
+    font-weight: 600;
+}
+.part-usage-btn:hover {
+    background: var(--bg-hover);
+}
+.part-usage-popover {
+    position: absolute;
+    z-index: 2000;
+    min-width: 320px;
+    max-width: min(560px, calc(100vw - 16px));
+    max-height: 60vh;
+    overflow: auto;
+    padding: 10px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.part-usage-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-size: 0.9rem;
+}
+.part-usage-close {
+    margin-left: auto;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 1rem;
+}
+.part-usage-empty {
+    margin-bottom: 6px;
+    color: var(--text-muted);
+    font-size: 0.85rem;
+}
+.part-usage-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+}
+.part-usage-table th,
+.part-usage-table td {
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--border-color);
+    text-align: left;
+}
+.part-usage-table td.num {
+    text-align: right;
+}
+.part-usage-table tbody tr:not(.current) {
+    cursor: pointer;
+}
+.part-usage-table tbody tr:not(.current):hover {
+    background: var(--bg-hover);
+}
+.part-usage-table tr.current {
+    color: var(--text-muted);
+}
+.part-usage-here {
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--bg-hover);
+    font-size: 0.75rem;
+}
