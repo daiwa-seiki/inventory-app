@@ -2091,7 +2091,9 @@ class UIManager {
     if (td.querySelector('input')) return;   // 入力中
     const id = td.dataset.id;
     const field = td.dataset.field;
-    const isHistory = field === 'hqty';
+    const isHistory = field.startsWith('h');
+    const isDate = field === 'date' || field === 'hdate';
+    const isText = field === 'orderNo' || field === 'horderNo';
     const rec = await this.db.get(isHistory ? 'shipmentHistory' : 'shipmentSchedules', id);
     if (!rec) return;
 
@@ -2100,12 +2102,16 @@ class UIManager {
       return;
     }
 
-    const before = field === 'date' ? (rec.shipmentDate || '') : (Number(rec.shipmentQuantity) || 0);
+    const before = isDate ? (rec.shipmentDate || '') : isText ? (rec.orderNo || '') : (Number(rec.shipmentQuantity) || 0);
     const input = document.createElement('input');
     input.className = 'ship-cell-input';
-    if (field === 'date') {
+    if (isDate) {
       input.type = 'date';
       input.value = before;
+    } else if (isText) {
+      input.type = 'text';
+      input.value = before;
+      input.placeholder = '0000000-000';
     } else {
       input.type = 'number';
       input.min = '0';
@@ -2119,7 +2125,7 @@ class UIManager {
     td.textContent = '';
     td.appendChild(input);
     input.focus();
-    if (input.type === 'number') input.select();
+    if (input.type !== 'date') input.select();
 
     let done = false;
     const restore = () => {
@@ -2134,9 +2140,12 @@ class UIManager {
       if (!save) { restore(); return; }
 
       let value;
-      if (field === 'date') {
+      if (isDate) {
         value = raw;
-        if (!value) { this.showAlert('希望納期を入力してください', 'error'); restore(); return; }
+        if (!value) { this.showAlert(`${field === 'date' ? '希望納期' : '出荷日'}を入力してください`, 'error'); restore(); return; }
+      } else if (isText) {
+        value = OrderManager.normalizeOrderNo(raw);
+        if (!value) { this.showAlert('発注番号を入力してください', 'error'); restore(); return; }
       } else {
         value = Number(raw);
         if (raw === '' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
@@ -2149,8 +2158,10 @@ class UIManager {
 
       input.disabled = true;
       try {
-        const msg = isHistory
-          ? await this._saveHistoryQty(id, value)
+        const msg = field === 'hqty' ? await this._saveHistoryQty(id, value)
+          : field === 'hdate' ? await this._saveHistoryDate(id, value)
+          : field === 'horderNo' ? await this._saveHistoryOrderNo(id, value)
+          : field === 'orderNo' ? await this._saveScheduleOrderNo(id, value)
           : await this._saveScheduleCell(id, field, value);
         this.showAlert(msg, 'success');
       } catch (error) {
@@ -2169,6 +2180,106 @@ class UIManager {
       else if (e.key === 'Enter') { e.preventDefault(); finish(true); }
     });
     input.addEventListener('blur', () => finish(true));
+  }
+
+  /**
+   * 出荷予定の発注番号を保存
+   * 発注番号が出荷予定のキーなので、新しい番号のキーに付け替える（同じ番号の出荷予定が既にあれば保存しない）。
+   * 新しい番号の出荷履歴が先に取り込まれていれば（未反映のもの）、その出荷数を差し引く
+   */
+  async _saveScheduleOrderNo(id, newNo) {
+    const old = await this.db.get('shipmentSchedules', id);
+    if (!old) throw new Error('出荷予定が見つかりません');
+    if (newNo !== id && await this.db.get('shipmentSchedules', newNo)) {
+      throw new Error(`発注番号 ${newNo} の出荷予定はすでにあります`);
+    }
+    const s = { ...old, id: newNo, orderNo: newNo, updatedAt: Date.now() };
+    const { ops: extra, applied } = await orderManager.applyPendingHistoryTo(s);
+    const ops = [];
+    if (newNo !== id) ops.push({ op: 'delete', store: 'shipmentSchedules', key: id });
+    ops.push({ op: 'put', store: 'shipmentSchedules', data: s }, ...extra);
+    ops.push({
+      op: 'put', store: 'ediLog', data: {
+        id: `EDI_${Date.now()}_N0001`, importedAt: Date.now(), fileName: '出荷予定の修正', orderNo: newNo,
+        kubun: '修正', result: '発注番号を変更',
+        content: `発注番号 ${old.orderNo || '（なし）'} → ${newNo}` + (applied ? `（出荷履歴 ${applied}件を反映、残 ${s.shipmentQuantity}）` : ''),
+        productCode: s.productCode, productName: s.productName, mjsDone: true
+      }
+    });
+    await this.db.batch(ops);
+    return `発注番号を ${newNo} にしました` + (applied ? `（出荷履歴にある出荷 ${applied}件を差し引き、残 ${s.shipmentQuantity}）` : '');
+  }
+
+  /** 出荷履歴の出荷日を保存 */
+  async _saveHistoryDate(id, value) {
+    const h = await this.db.get('shipmentHistory', id);
+    if (!h) throw new Error('出荷履歴が見つかりません');
+    await this.db.put('shipmentHistory', { ...h, shipmentDate: value, updatedAt: Date.now() });
+    return `出荷日を ${value} にしました`;
+  }
+
+  /**
+   * 出荷履歴の発注番号を保存
+   * 出荷数を、前の番号の出荷予定から新しい番号の出荷予定へ移す（出荷済数を付け替える）
+   *  - EDI に対応していない取引先: 残が0なら完了、残があれば有効
+   *  - EDI の取引先: 新しい番号の出荷予定は、出荷履歴に載ったので完了（今までの決まりどおり）。前の番号の状態は変えない
+   *  - 新しい番号の出荷予定が無ければ未反映にしておき、あとで出荷予定が来たら反映する
+   */
+  async _saveHistoryOrderNo(id, newNo) {
+    const h = await this.db.get('shipmentHistory', id);
+    if (!h) throw new Error('出荷履歴が見つかりません');
+    const qty = Number(h.shipmentQuantity) || 0;
+    const oldNo = OrderManager.normalizeOrderNo(h.orderNo || '');
+    const at = Date.now();
+    const ops = [];
+    const notes = [];
+    let logN = 0;
+    const log = (orderNo, s, content) => ops.push({
+      op: 'put', store: 'ediLog', data: {
+        id: `EDI_${at}_O${String(++logN).padStart(4, '0')}`, importedAt: at, fileName: '出荷履歴の修正', orderNo,
+        kubun: '出荷', result: '出荷済数を更新', content,
+        productCode: s.productCode, productName: s.productName, mjsDone: true
+      }
+    });
+
+    // 前の番号の出荷予定から出荷数を戻す
+    if (h.applied !== false && oldNo && qty > 0) {
+      const s0 = await this.db.get('shipmentSchedules', oldNo);
+      if (s0) {
+        const s = { ...s0, updatedAt: at };
+        s.shippedQty = Math.max(0, (Number(s0.shippedQty) || 0) - qty);
+        const remain = Math.max(0, (Number(s.orderQty) || 0) - s.shippedQty);
+        if (!OrderManager.isEdiCustomer(s) && s.status !== '取消') s.status = remain === 0 ? '完了' : '有効';
+        OrderManager.recalc(s);
+        ops.push({ op: 'put', store: 'shipmentSchedules', data: s });
+        log(oldNo, s, `出荷履歴の発注番号を ${newNo} に変更したため、出荷 ${qty}個を戻す 出荷済 ${s0.shippedQty || 0}→${s.shippedQty}` +
+          (s.status !== s0.status ? `（${s0.status}→${s.status}）` : ''));
+        notes.push(`${oldNo} の出荷済数を ${s0.shippedQty || 0}→${s.shippedQty}`);
+      }
+    }
+
+    // 新しい番号の出荷予定に出荷数を足す
+    let applied = false;
+    const s1 = qty > 0 ? await this.db.get('shipmentSchedules', newNo) : null;
+    if (s1) {
+      const s = { ...s1, updatedAt: at };
+      s.shippedQty = (Number(s1.shippedQty) || 0) + qty;
+      const remain = Math.max(0, (Number(s.orderQty) || 0) - s.shippedQty);
+      if (s.status === '有効' && (OrderManager.isEdiCustomer(s) || remain === 0)) s.status = '完了';
+      else if (!OrderManager.isEdiCustomer(s) && s.status === '完了' && remain > 0) s.status = '有効';
+      OrderManager.recalc(s);
+      ops.push({ op: 'put', store: 'shipmentSchedules', data: s });
+      log(newNo, s, `出荷履歴の発注番号を ${oldNo || '（なし）'} から変更したため、出荷 ${qty}個を反映 出荷済 ${s1.shippedQty || 0}→${s.shippedQty}` +
+        (s.status !== s1.status ? `（${s1.status}→${s.status}）` : ''));
+      notes.push(`${newNo} の出荷済数を ${s1.shippedQty || 0}→${s.shippedQty}`);
+      applied = true;
+    } else if (qty > 0) {
+      notes.push(`${newNo} の出荷予定は無いので、出荷予定が来たら反映します`);
+    }
+
+    ops.unshift({ op: 'put', store: 'shipmentHistory', data: { ...h, orderNo: newNo, applied, updatedAt: at } });
+    await this.db.batch(ops);
+    return `発注番号を ${newNo} にしました` + (notes.length ? `（${notes.join('・')}）` : '');
   }
 
   /** 出荷予定の残数・希望納期を保存（「編集」と同じく、発注数量 = 出荷済数 + 残数） */
@@ -2592,9 +2703,10 @@ class UIManager {
             </tr>
           </thead>
           ${this._renderShipmentDateGroups(shipments, 'schedule', s => `
-                <td>
+                <td class="ship-edit-cell" data-id="${this._escNote(s.id)}" data-field="orderNo"
+                    onclick="uiManager.editShipmentCell(this)" title="クリックして発注番号を入力">
                   ${s.orderNo || '-'}
-                  ${s.needsCheck ? `<span class="needs-check" title="${String(s.needsCheck).replace(/"/g, '&quot;')}（クリックで確認済みにする）" onclick="uiManager.resolveNeedsCheck('${s.id}')">⚠ 要確認</span>` : ''}
+                  ${s.needsCheck ? `<span class="needs-check" title="${String(s.needsCheck).replace(/"/g, '&quot;')}（クリックで確認済みにする）" onclick="event.stopPropagation(); uiManager.resolveNeedsCheck('${s.id}')">⚠ 要確認</span>` : ''}
                   ${s.status && s.status !== '有効' ? `<span class="ship-date-badge ship-date-past">${s.status}</span>` : ''}
                 </td>
                 <td>${s.productCode}</td>
@@ -2955,12 +3067,14 @@ ${sections}
             </tr>
           </thead>
           ${this._renderShipmentDateGroups(records, 'history', r => `
-                <td>${cur === 'all' ? `<span class="ship-customer-badge">${this._escNote(customerName(r))}</span> ` : ''}${r.orderNo || '-'}</td>
+                <td class="ship-edit-cell" data-id="${this._escNote(r.id)}" data-field="horderNo"
+                    onclick="uiManager.editShipmentCell(this)" title="クリックして発注番号を入力">${cur === 'all' ? `<span class="ship-customer-badge">${this._escNote(customerName(r))}</span> ` : ''}${r.orderNo || '-'}</td>
                 <td>${r.productCode}</td>
                 <td>${r.productName}</td>
                 <td class="ship-edit-cell" data-id="${this._escNote(r.id)}" data-field="hqty"
                     onclick="uiManager.editShipmentCell(this)" title="クリックして出荷数を入力">${r.shipmentQuantity.toLocaleString('ja-JP')}</td>
-                <td>${r.shipmentDate}</td>
+                <td class="ship-edit-cell" data-id="${this._escNote(r.id)}" data-field="hdate"
+                    onclick="uiManager.editShipmentCell(this)" title="クリックして出荷日を入力">${r.shipmentDate}</td>
                 <td style="color: var(--text-muted); font-size: 0.85rem;">${ModelUtils.formatDateTime(r.importedAt)}</td>`, filters,
             '<tr><td colspan="6" style="text-align: center; color: #888;">出荷履歴はありません。CSVをインポートしてください。</td></tr>')}
         </table>
