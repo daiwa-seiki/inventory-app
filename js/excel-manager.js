@@ -1058,7 +1058,14 @@ class ExcelManager {
 
         const codeIndex = headers.findIndex(h => h === '商品ｺｰﾄﾞ' || h === '商品コード' || h === '製品番号');
         const nameIndex = headers.findIndex(h => h === '商品名' || h === '製品名');
-        const quantityIndex = headers.findIndex(h => h === '数量' || h === '出荷数');
+        // 数量: 売上明細表（出荷明細表）は「数量」列が2つある（伝票の合計数量 と 【明細】以降の行ごとの数量）。
+        //       行ごとの数量（【明細】より後の「数量」）を使う。【明細】が無い形式は最後の「数量」
+        const isQtyHeader = (h) => h === '数量' || h === '出荷数';
+        const detailStart = headers.indexOf('【明細】');
+        let quantityIndex = detailStart >= 0 ? headers.findIndex((h, i) => i > detailStart && isQtyHeader(h)) : -1;
+        if (quantityIndex === -1) quantityIndex = headers.findLastIndex(isQtyHeader);
+        // 以前は最初の「数量」列（伝票の合計）を使っていた。取込済みの判定のため、その列も覚えておく
+        const legacyQtyIndex = headers.findIndex(isQtyHeader);
         const dateIndex = headers.findIndex(h => h === '出荷予定日' || h === '出荷日' || h === '出荷実績日' || h === '発行日');
         const { orderIdx, detailIdx } = this.findPurchaseOrderColumns(headers);  // 任意列（あれば出荷予定の残数を減らす）
         // 売上明細表（伝票NO・行NO 列あり）の場合: 伝票NO＋行NO で1行を特定（二重取込の判定に使う）、取引区分で返品などを区別
@@ -1092,6 +1099,7 @@ class ExcelManager {
         // 同じ出荷履歴を二度取り込んでも、出荷済数が二重に増えないようにする
         const existingIds = new Set((await this.db.getAll('shipmentHistory')).map(r => r.id));
         const occurrence = new Map();
+        const legacyOccurrence = new Map();
 
         for (let i = 1; i < lines.length; i++) {
             const values = this.parseCSVLine(lines[i]);
@@ -1152,7 +1160,18 @@ class ExcelManager {
                 occurrence.set(baseId, n);
                 id = `${baseId}_${n}`;
             }
-            if (existingIds.has(id)) {
+            // 以前の数量列（伝票の合計数量）で取り込んだ行も、取込済みとして除外する
+            let legacyId = '';
+            if (!slipNo && legacyQtyIndex >= 0 && legacyQtyIndex !== quantityIndex) {
+                const legacyQty = parseFloat((values[legacyQtyIndex] || '').trim());
+                if (!isNaN(legacyQty)) {
+                    const legacyBase = `HIST_${orderNo || productCode}_${shipmentDate}_${legacyQty}`;
+                    const ln = (legacyOccurrence.get(legacyBase) || 0) + 1;
+                    legacyOccurrence.set(legacyBase, ln);
+                    legacyId = `${legacyBase}_${ln}`;
+                }
+            }
+            if (existingIds.has(id) || (legacyId && existingIds.has(legacyId))) {
                 duplicateCount++;
                 continue;
             }
