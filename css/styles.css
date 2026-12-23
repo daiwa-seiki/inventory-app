@@ -1386,3 +1386,87 @@ body {
 .chg-table td:nth-child(6) {
     white-space: nowrap;
 }
+
+/* 部品を数えた記録 */
+.count-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-sm);
+    padding: 12px 16px 8px;
+}
+.count-summary {
+    color: var(--text-secondary);
+    font-size: 0.9rem;
+}
+.count-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    white-space: nowrap;
+    vertical-align: middle;
+}
+.count-badge.count-none {
+    background: rgba(245, 158, 11, 0.2);
+    color: var(--text-primary);
+    font-weight: 600;
+}
+.count-badge.count-done {
+    background: var(--bg-hover);
+    color: var(--text-secondary);
+}
+.stock-unconfirmed {
+    opacity: 0.55;
+}
+.count-modal {
+    max-width: 860px;
+    width: calc(100vw - 32px);
+}
+.count-unshipped {
+    padding: 10px 12px;
+    margin-bottom: var(--spacing-md);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+}
+.count-unshipped > label {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.count-unshipped-input {
+    width: 100px !important;
+}
+.count-others {
+    margin-top: 8px;
+}
+.count-others summary {
+    cursor: pointer;
+    font-size: 0.9rem;
+}
+.count-other-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 4px 0 4px 16px;
+    font-size: 0.9rem;
+}
+.count-table-wrap {
+    max-height: 50vh;
+    overflow: auto;
+}
+.count-table td.num {
+    text-align: right;
+}
+.count-table .count-input {
+    width: 110px;
+    padding: 0.25rem 0.5rem;
+}
+.count-shared {
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--bg-hover);
+    font-size: 0.75rem;
+}

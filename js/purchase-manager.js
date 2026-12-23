@@ -235,12 +235,17 @@ class PurchaseManager {
     async markArrived(orderId, arrivedDate, qtyByLine = {}, userName = '') {
         const order = await this.db.get('purchaseOrders', orderId);
         if (!order) throw new Error('注文が見つかりません');
-        const [parts, inventory] = await Promise.all([this.db.getAll('parts'), this.db.getAll('inventory')]);
+        const [parts, inventory, counts] = await Promise.all([
+            this.db.getAll('parts'), this.db.getAll('inventory'), this.db.getAll('partCounts')
+        ]);
         const partSet = new Set(parts.map(p => p.partCode));
         const stock = new Map(inventory.map(i => [i.partCode, PurchaseManager.num(i.currentStock)]));
+        const invMap = new Map(inventory.map(i => [i.partCode, i]));
+        const countMap = new Map(counts.map(c => [c.partCode, c]));
         const ops = [];
         const added = [];
         const skipped = [];
+        const covered = [];   // 数えた日より前の到着のため、在庫を足さなかった部品
         const now = Date.now();
         const lines = (order.lines || []).map(l => {
             const line = { ...l };
@@ -252,11 +257,18 @@ class PurchaseManager {
                 return line;
             }
             const amount = got * (PurchaseManager.num(line.yield) || 1);
+            // 数えた日より前の到着は、数えた数にもう入っているので足さない
+            if (amount > 0 && PartCount.coversArrival(countMap.get(line.partCode), arrivedDate)) {
+                covered.push(line.partCode);
+                line.stockAdded = true;
+                return line;
+            }
             if (amount > 0) {
                 const prev = stock.get(line.partCode) || 0;
                 const next = prev + amount;
                 stock.set(line.partCode, next);
-                ops.push({ op: 'put', store: 'inventory', data: { partCode: line.partCode, currentStock: next, updatedAt: now } });
+                // 在庫データのほかの項目は消さない
+                ops.push({ op: 'put', store: 'inventory', data: { ...(invMap.get(line.partCode) || {}), partCode: line.partCode, currentStock: next, updatedAt: now } });
                 const h = new StockHistory(line.partCode, '入荷', amount, prev, next,
                     `発注の到着: ${order.vendorName || ''} ${line.itemName || ''}`.trim(), '').toObject();
                 if (userName) h.createdBy = userName;   // 無ければサインイン中の人（StockHistory の既定）
@@ -271,7 +283,7 @@ class PurchaseManager {
             data: { ...order, lines, status: PURCHASE_STATUS.ARRIVED, arrivedDate, updatedAt: now, updatedBy: userName }
         });
         await this.db.batch(ops);
-        return { added, skipped };
+        return { added, skipped, covered };
     }
 
     async setStatus(orderId, status, userName = '') {

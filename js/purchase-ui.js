@@ -318,7 +318,8 @@
           const r = await this._pm().markArrived(orderId, overlay.querySelector('#po-arrive-date').value || PurchaseManager.today(), qty, this._userName());
           overlay.remove();
           const msg = r.added.length ? `到着にしました。在庫に足した部品: ${r.added.map(a => `${esc(a.partCode)} +${a.amount}`).join('、')}` : '到着にしました';
-          this.showAlert(msg + (r.skipped.length ? `<br>部品マスタに無いため在庫は変えていません: ${r.skipped.map(esc).join('、')}` : ''));
+          this.showAlert(msg + (r.skipped.length ? `<br>部品マスタに無いため在庫は変えていません: ${r.skipped.map(esc).join('、')}` : '') +
+            (r.covered?.length ? `<br>数えた日より前の到着のため在庫は増やしていません: ${r.covered.map(esc).join('、')}` : ''));
           await this.loadOrder();
         } catch (err) {
           console.error(err);

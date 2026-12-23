@@ -30,6 +30,8 @@ const DB_STORE_DEFS = {
     ediLog:            { keyPath: 'id',           indexes: { orderNo: 'orderNo', importedAt: 'importedAt' } },
     // 出荷予定・出荷履歴を画面で手動変更した記録（EDI反映履歴とは別）
     shipmentChangeLog: { keyPath: 'id',           indexes: { orderNo: 'orderNo', at: 'at' } },
+    // 部品を数えた記録（部品ごとに最新の1件）。在庫データとは別に持つ（到着・出荷で在庫を書き換えても消えないように）
+    partCounts:        { keyPath: 'partCode',     indexes: { countedAt: 'countedAt' } },
     appSettings:       { keyPath: 'key',          indexes: {} }
 };
 

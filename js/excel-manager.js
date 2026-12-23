@@ -936,17 +936,22 @@ class ExcelManager {
     async buildShipmentStockAdjustOps(record, delta, reasonHead) {
         const out = { ops: [], noBom: false };
         if (!delta) return out;
-        const [allParts, allInventory] = await Promise.all([
+        const [allParts, allInventory, allCounts] = await Promise.all([
             this.db.getAll('parts'),
-            this.db.getAll('inventory')
+            this.db.getAll('inventory'),
+            this.db.getAll('partCounts')
         ]);
+        const countMap = new Map(allCounts.map(c => [c.partCode, c]));
         const parts = allParts.filter(p => p.productCode === record.productCode && (Number(p.quantity) || 0) > 0);
         if (parts.length === 0) { out.noBom = true; return out; }
+        out.covered = 0;
         const inventoryMap = new Map(allInventory.map(i => [i.partCode, i]));
 
         // 同じ部品が1つの製品に複数行あれば合計
         const byPart = new Map();
         for (const p of parts) {
+            // 数えた日（その日を含む）までの出荷は、数えた数に入っていないので直さない
+            if (PartCount.coversShipment(countMap.get(p.partCode), record.shipmentDate)) { out.covered++; continue; }
             const e = byPart.get(p.partCode) || { amount: 0, process: p.process || '' };
             e.amount += (Number(p.quantity) || 0) * delta;
             byPart.set(p.partCode, e);
@@ -975,13 +980,15 @@ class ExcelManager {
      * @returns {Promise<{ops: Array, errors: string[], deductedIds: Set<string>, partCount: number, clampedCount: number}>}
      */
     async buildShipmentStockDeductOps(records) {
-        const result = { ops: [], errors: [], deductedIds: new Set(), partCount: 0, clampedCount: 0 };
+        const result = { ops: [], errors: [], deductedIds: new Set(), partCount: 0, clampedCount: 0, coveredParts: new Set() };
         if (records.length === 0) return result;
 
-        const [allParts, allInventory] = await Promise.all([
+        const [allParts, allInventory, allCounts] = await Promise.all([
             this.db.getAll('parts'),
-            this.db.getAll('inventory')
+            this.db.getAll('inventory'),
+            this.db.getAll('partCounts')
         ]);
+        const countMap = new Map(allCounts.map(c => [c.partCode, c]));
         const partsByProduct = new Map();
         for (const p of allParts) {
             if (!partsByProduct.has(p.productCode)) partsByProduct.set(p.productCode, []);
@@ -999,6 +1006,11 @@ class ExcelManager {
                 continue;
             }
             for (const p of parts) {
+                // 数えた日（その日を含む）までの出荷は、数えた数に入っていないので引かない
+                if (PartCount.coversShipment(countMap.get(p.partCode), r.shipmentDate)) {
+                    result.coveredParts.add(p.partCode);
+                    continue;
+                }
                 const amount = (Number(p.quantity) || 0) * (Number(r.shipmentQuantity) || 0);
                 if (!byPart.has(p.partCode)) byPart.set(p.partCode, { amount: 0, process: p.process || '', sources: [] });
                 const e = byPart.get(p.partCode);
@@ -1234,6 +1246,7 @@ class ExcelManager {
             message: `インポート完了: 成功 ${successCount}件、取込済みのため除外 ${duplicateCount}件、スキップ ${skipCount}件、エラー ${errorCount}件` +
                 (orderIdx >= 0 ? `<br>出荷予定に反映: ${apply.applied}件（うち完了 ${apply.completed}件）` : '<br>※「発注番号」列が無いため、出荷予定には反映していません') +
                 `<br>現在庫を減算: ${stock.partCount}部品` + (stock.clampedCount > 0 ? `（うち在庫が足りず0で止めた ${stock.clampedCount}部品）` : '') +
+                (stock.coveredParts.size > 0 ? `<br>数えた日以前の出荷のため減らさなかった部品: ${stock.coveredParts.size}部品` : '') +
                 ` (${(totalTime / 1000).toFixed(1)}秒)`
         };
     }
