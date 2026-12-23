@@ -526,6 +526,14 @@ function isActiveShipment(s) {
  * @param {object} s - 出荷予定データ
  * @returns {boolean}
  */
+/**
+ * 出荷日を過ぎたのにまだ出荷していない出荷予定か（遅れている注文）
+ * 必要数には含め、画面では「遅れ」と分かるようにする
+ */
+function isOverdueShipment(s) {
+    return !!s.shipmentDate && !isUpcomingShipment(s);
+}
+
 function isUpcomingShipment(s) {
     const d = s.shipmentDate;
     if (!d) return true;

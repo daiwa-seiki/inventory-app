@@ -1470,3 +1470,117 @@ body {
     background: var(--bg-hover);
     font-size: 0.75rem;
 }
+
+/* 在庫管理（現場用）の一覧と判定 */
+.inv-table td.num {
+    text-align: right;
+}
+.inv-sub {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+.inv-part-link {
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--primary);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+.inv-part-link:hover {
+    text-decoration: underline;
+}
+.judge {
+    display: inline-block;
+    padding: 1px 10px;
+    border-radius: 999px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.judge-short {
+    background: rgba(239, 68, 68, 0.85);
+    color: #fff;
+}
+.judge-check {
+    background: rgba(245, 158, 11, 0.2);
+    color: var(--text-primary);
+}
+.judge-ok {
+    font-weight: 400;
+    color: var(--text-secondary);
+}
+
+/* 部品の詳しい画面 */
+.part-detail-modal {
+    max-width: 920px;
+    width: calc(100vw - 32px);
+    max-height: calc(100vh - 32px);
+    overflow: auto;
+}
+.pd-summary {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+    margin-bottom: var(--spacing-md);
+}
+.pd-cell {
+    padding: 10px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+}
+.pd-label {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+.pd-value {
+    font-size: 1.4rem;
+    font-weight: 700;
+}
+.pd-note {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+.pd-title {
+    margin: var(--spacing-md) 0 6px;
+    font-size: 1rem;
+}
+.pd-table th.num,
+.pd-table td.num {
+    text-align: right;
+}
+.pd-table tr.pd-here td {
+    background: var(--bg-hover);
+}
+.pd-scroll {
+    max-height: 260px;
+    overflow: auto;
+}
+.pd-usage {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 20px;
+}
+.pd-products {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.pd-product {
+    padding: 4px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--primary);
+    cursor: pointer;
+    font: inherit;
+    font-size: 0.85rem;
+}
+.pd-product.current {
+    color: var(--text-muted);
+    cursor: default;
+}
+@media (max-width: 700px) {
+    .pd-summary { grid-template-columns: repeat(2, 1fr); }
+}

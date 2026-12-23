@@ -651,49 +651,210 @@ class UIManager {
         <span class="count-summary">数えた部品 ${counted} / ${items.length}点</span>
       </div>
       <div class="table-container" style="padding: 0 16px 16px;">
-        <table class="data-table">
+        <table class="data-table inv-table">
           <thead>
             <tr>
               <th>部品番号</th>
               <th>部品名</th>
-              <th>現在庫</th>
-              <th>注残在庫</th>
-              <th>単価</th>
-              <th>在庫金額</th>
+              <th title="数えた数（数えた日と人）。まだ数えていない部品は「未確認」">残り</th>
+              <th title="出荷予定（遅れも含む）× 使用数。ほかの製品で使う分も含む">今後必要</th>
+              <th title="発注済みでまだ届いていない数">発注残</th>
+              <th>判定</th>
               <th>発注</th>
             </tr>
           </thead>
           <tbody>
-            ${items.map(i => {
-              const orderRemainingClass = i.orderRemaining < 0 ? 'text-danger' : '';
-              return `
+            ${items.map(i => `
                 <tr>
-                  <td>${i.partCode} ${this._partUsageButton(i.partCode, i.productCode || productCode)}</td>
-                  <td>${i.partName}</td>
+                  <td>${esc(i.partCode)} ${this._partUsageButton(i.partCode, i.productCode || productCode)}</td>
+                  <td>
+                    <button class="inv-part-link" type="button" data-part-code="${esc(i.partCode)}" data-product-code="${esc(i.productCode || productCode)}"
+                      onclick="uiManager.showPartDetail(this.dataset.partCode, this.dataset.productCode)"
+                      title="発注の履歴・使用量などを見る">${esc(i.partName)} ›</button>
+                  </td>
                   <td>
                     <input
                       type="number"
                       class="form-input ${i.count ? '' : 'stock-unconfirmed'}"
-                      style="width: 120px; display: inline-block; padding: 0.25rem 0.5rem;"
+                      style="width: 100px; display: inline-block; padding: 0.25rem 0.5rem;"
                       value="${i.currentStock}"
-                      data-part-code="${i.partCode}"
+                      data-part-code="${esc(i.partCode)}"
                       data-current-stock="${i.currentStock}"
                       onkeydown="if(event.key === 'Enter' && !event.isComposing) { event.preventDefault(); event.target.blur(); }"
                       onblur="uiManager.handleStockInput(event)"
                     />
                     ${this._countStatusHtml(i.count)}
                   </td>
-                  <td class="${orderRemainingClass}">${i.orderRemaining.toLocaleString('ja-JP')}</td>
-                  <td>${ModelUtils.formatCurrency(i.unitCost)}</td>
-                  <td>${ModelUtils.formatCurrency(i.unitCost * i.currentStock)}</td>
+                  <td class="num">${(i.required || 0).toLocaleString('ja-JP')}${i.overdueRequired ? `<div class="inv-sub">うち遅れ ${i.overdueRequired.toLocaleString('ja-JP')}</div>` : ''}</td>
+                  <td class="num">${(i.onOrder || 0).toLocaleString('ja-JP')}</td>
+                  <td>${this._judgeHtml(i.judge)}</td>
                   <td><button class="btn btn-sm btn-accent" onclick="uiManager.showOrderModal(${i.id})">📦 発注</button></td>
                 </tr>
-              `;
-            }).join('')}
+              `).join('')}
           </tbody>
         </table>
       </div>
     `;
+  }
+
+  /** 判定の表示（箱を確認／足りる／○個不足） */
+  _judgeHtml(j) {
+    if (!j || j.kind === 'check') return '<span class="judge judge-check" title="まだ数えていないので、箱を見て確認してください">箱を確認</span>';
+    if (j.kind === 'short') return `<span class="judge judge-short" title="残り＋発注残では、今後必要な数に足りません">${j.short.toLocaleString('ja-JP')}個不足</span>`;
+    return '<span class="judge judge-ok" title="残り＋発注残で、今後必要な数に足ります">足りる</span>';
+  }
+
+  /**
+   * 部品の詳しい画面（在庫管理で部品名を押したとき）
+   *  - 残り・今後必要（製品ごとの内訳、遅れ）・発注残・判定
+   *  - 過去の発注（発注日・到着日・日数・数量・単価・発注先）
+   *  - 使用量（完了した出荷 × 部品構成。直近12か月の合計・月平均・出荷回数）
+   *  - 同じ部品を使う製品
+   */
+  async showPartDetail(partCode, fromProductCode) {
+    const esc = (t) => this._escNote(t);
+    const fmt = (n) => (Number(n) || 0).toLocaleString('ja-JP');
+    const [parts, products, inventory, counts, schedules, history, orders] = await Promise.all([
+      this.db.getAll('parts'), this.db.getAll('products'), this.db.get('inventory', partCode),
+      this.db.get('partCounts', partCode), this.db.getAll('shipmentSchedules'),
+      this.db.getAll('shipmentHistory'), this.db.getAll('purchaseOrders')
+    ]);
+    const nameOf = new Map(products.map(p => [p.productCode, p.productName]));
+    const mine = parts.filter(p => p.partCode === partCode);
+    if (mine.length === 0) return;
+    const partName = mine[0].partName;
+    const useBy = new Map();   // 製品 → 使用数（同じ製品に2行あれば合計）
+    for (const p of mine) useBy.set(p.productCode, (useBy.get(p.productCode) || 0) + (Number(p.quantity) || 0));
+
+    // 今後必要（製品ごと）
+    const need = [];
+    for (const [code, use] of useBy) {
+      const act = schedules.filter(s => s.productCode === code && isActiveShipment(s));
+      const qty = act.reduce((a, s) => a + (Number(s.shipmentQuantity) || 0), 0);
+      const late = act.filter(isOverdueShipment).reduce((a, s) => a + (Number(s.shipmentQuantity) || 0), 0);
+      const next = act.map(s => s.shipmentDate).filter(Boolean).sort()[0] || '';
+      need.push({ code, name: nameOf.get(code) || '', use, qty, need: qty * use, late: late * use, next, n: act.length });
+    }
+    need.sort((a, b) => b.need - a.need || a.code.localeCompare(b.code));
+    const required = need.reduce((a, r) => a + r.need, 0);
+    const lateTotal = need.reduce((a, r) => a + r.late, 0);
+    const stock = Number(inventory?.currentStock) || 0;
+
+    // 発注（過去の発注・発注残）
+    const lines = [];
+    for (const o of orders) {
+      if (o.status === '取消') continue;
+      for (const l of o.lines || []) {
+        if (l.partCode !== partCode) continue;
+        const yieldN = PurchaseManager.num(l.yield) || 1;
+        const qty = PurchaseManager.num(l.qty);
+        const days = o.arrivedDate && o.orderDate
+          ? Math.round((new Date(o.arrivedDate) - new Date(o.orderDate)) / 86400000) : null;
+        lines.push({ o, l, qty, yieldN, pieces: qty * yieldN, days, price: PurchaseManager.unitPriceJPY(o, l) });
+      }
+    }
+    lines.sort((a, b) => String(b.o.orderDate || '').localeCompare(String(a.o.orderDate || '')) || (b.o.createdAt || 0) - (a.o.createdAt || 0));
+    const onOrder = lines.filter(x => x.o.status === '発注済').reduce((a, x) => a + x.pieces, 0);
+    const judge = InventoryLogic.judge(counts, stock, onOrder, required);
+    const leadDays = lines.map(x => x.days).filter(d => d !== null && d >= 0);
+    const avgLead = leadDays.length ? Math.round(leadDays.reduce((a, d) => a + d, 0) / leadDays.length) : null;
+
+    // 使用量（完了した出荷 × 部品構成）
+    const since = new Date();
+    since.setFullYear(since.getFullYear() - 1);
+    const sinceStr = `${since.getFullYear()}-${String(since.getMonth() + 1).padStart(2, '0')}-${String(since.getDate()).padStart(2, '0')}`;
+    let year = 0, times = 0, lastUsed = '';
+    const months = new Set();
+    for (const h of history) {
+      const use = useBy.get(h.productCode);
+      const q = Number(h.shipmentQuantity) || 0;
+      if (!use || q <= 0 || !h.shipmentDate) continue;
+      if (h.shipmentDate > lastUsed) lastUsed = h.shipmentDate;
+      if (h.shipmentDate < sinceStr) continue;
+      year += use * q;
+      times++;
+      months.add(h.shipmentDate.slice(0, 7));
+    }
+
+    document.getElementById('part-detail')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'part-detail';
+    overlay.className = 'modal-overlay active';
+    overlay.innerHTML = `
+      <div class="modal part-detail-modal">
+        <div class="modal-header">
+          <h2 class="modal-title">${esc(partCode)} ${esc(partName)}</h2>
+          <button class="modal-close" data-close>&times;</button>
+        </div>
+
+        <div class="pd-summary">
+          <div class="pd-cell"><div class="pd-label">残り</div><div class="pd-value">${counts ? fmt(stock) : '未確認'}</div>
+            <div class="pd-note">${counts ? `${ModelUtils.formatDateTime(counts.countedAt)} ${esc(counts.countedBy || '')}` : `記録上 ${fmt(stock)}`}</div></div>
+          <div class="pd-cell"><div class="pd-label">今後必要</div><div class="pd-value">${fmt(required)}</div>
+            <div class="pd-note">${lateTotal ? `うち遅れ ${fmt(lateTotal)}` : 'ほかの製品の分も含む'}</div></div>
+          <div class="pd-cell"><div class="pd-label">発注残</div><div class="pd-value">${fmt(onOrder)}</div>
+            <div class="pd-note">発注済み・未入荷</div></div>
+          <div class="pd-cell"><div class="pd-label">判定</div><div class="pd-value">${this._judgeHtml(judge)}</div>
+            <div class="pd-note">${avgLead !== null ? `届くまで平均 ${avgLead}日` : '&nbsp;'}</div></div>
+        </div>
+
+        <h3 class="pd-title">今後必要な数の内訳</h3>
+        ${need.length === 0 ? '' : `
+        <table class="data-table pd-table">
+          <thead><tr><th>製品</th><th class="num">使用数</th><th class="num">出荷予定（残）</th><th class="num">必要</th><th>次の出荷日</th></tr></thead>
+          <tbody>${need.map(r => `
+            <tr class="${r.code === fromProductCode ? 'pd-here' : ''}">
+              <td>${esc(r.code)} ${esc(r.name)}${r.code === fromProductCode ? ' <span class="part-usage-here">この製品</span>' : ''}</td>
+              <td class="num">${fmt(r.use)}</td>
+              <td class="num">${r.n ? `${fmt(r.qty)}（${r.n}件）` : '-'}</td>
+              <td class="num">${fmt(r.need)}${r.late ? `<div class="inv-sub">うち遅れ ${fmt(r.late)}</div>` : ''}</td>
+              <td>${esc(r.next || '-')}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>`}
+
+        <h3 class="pd-title">使用量（完了した出荷 × 部品構成）</h3>
+        <div class="pd-usage">
+          <span>直近12か月 <b>${fmt(year)}</b></span>
+          <span>月平均 <b>${fmt(Math.round(year / 12 * 10) / 10)}</b></span>
+          <span>出荷 <b>${fmt(times)}</b>回（使った月 ${months.size}/12か月）</span>
+          <span>最後に使った日 <b>${esc(lastUsed || '-')}</b></span>
+        </div>
+
+        <h3 class="pd-title">過去の発注（${lines.length}件）</h3>
+        ${lines.length === 0 ? '<div class="form-hint">発注の記録はまだありません。</div>' : `
+        <div class="pd-scroll">
+          <table class="data-table pd-table">
+            <thead><tr><th>発注日</th><th>到着日</th><th class="num">日数</th><th class="num">数量</th><th class="num">単価</th><th>発注先</th><th>状態</th></tr></thead>
+            <tbody>${lines.map(x => `
+              <tr>
+                <td>${esc(x.o.orderDate || '-')}</td>
+                <td>${esc(x.o.arrivedDate || '-')}</td>
+                <td class="num">${x.days !== null ? `${x.days}日` : '-'}</td>
+                <td class="num">${fmt(x.qty)}${esc(x.l.unit || '')}${x.yieldN !== 1 ? `<div class="inv-sub">部品 ${fmt(x.pieces)}個</div>` : ''}</td>
+                <td class="num">${x.price != null ? '¥' + fmt(Math.round(x.price * 100) / 100) : '-'}</td>
+                <td>${esc(x.o.vendorName || '-')}</td>
+                <td>${esc(x.o.status || '')}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>`}
+
+        <h3 class="pd-title">同じ部品を使う製品（${useBy.size}製品）</h3>
+        <div class="pd-products">
+          ${[...useBy].map(([code, use]) => `
+            <button type="button" class="pd-product ${code === fromProductCode ? 'current' : ''}" data-product-code="${esc(code)}"
+              ${code === fromProductCode ? 'disabled' : ''}>${esc(code)} ${esc(nameOf.get(code) || '')}（使用数 ${fmt(use)}）</button>`).join('')}
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const close = () => overlay.remove();
+    overlay.querySelector('[data-close]').addEventListener('click', close);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+    overlay.querySelectorAll('.pd-product:not(.current)').forEach(b => b.addEventListener('click', () => {
+      close();
+      window.searchManager?.navigateToProduct(b.dataset.productCode, 'inventory');
+    }));
   }
 
   /** 数えた記録の表示（確認済みなら日付と人、まだなら「未確認」） */
@@ -1573,8 +1734,8 @@ class UIManager {
     const pendingOrderMap = PurchaseManager.pendingByPart(allOrders);
 
     const shipmentByProduct = new Map();
-    // 必要数に入れるのは今日以降の出荷予定だけ（取消・完了・出荷日が過ぎたものは除く）
-    for (const s of allShipments.filter(x => isActiveShipment(x) && isUpcomingShipment(x))) {
+    // 必要数に入れるのは未出荷の出荷予定（取消・完了は除く。出荷日を過ぎた遅れも含める）
+    for (const s of allShipments.filter(x => isActiveShipment(x))) {
       shipmentByProduct.set(s.productCode,
         (shipmentByProduct.get(s.productCode) || 0) + s.shipmentQuantity);
     }
