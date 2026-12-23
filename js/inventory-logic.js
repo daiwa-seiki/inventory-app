@@ -342,7 +342,7 @@ class InventoryLogic {
     /**
      * 注残在庫を計算
      * 注残在庫 = 現在庫 - Σ(構成数 × 該当する製品の出荷数)
-     * ※ 差し引くのは今日以降の出荷予定だけ（出荷日が過ぎた予定は除く）
+     * ※ 出荷日を過ぎてまだ出荷していない予定（遅れ）も差し引く
      * @param {string} partCode - 部品番号
      * @returns {Promise<number>} 注残在庫
      */
@@ -360,8 +360,8 @@ class InventoryLogic {
                 // この製品の出荷予定を取得
                 const shipments = await this.db.getByIndex('shipmentSchedules', 'productCode', part.productCode);
 
-                // 未出荷の出荷予定の合計（取消・完了・出荷日が過ぎたものは除く）
-                for (const shipment of shipments.filter(x => isActiveShipment(x) && isUpcomingShipment(x))) {
+                // 未出荷の出荷予定の合計（取消・完了は除く。出荷日を過ぎた遅れも含める）
+                for (const shipment of shipments.filter(x => isActiveShipment(x))) {
                     reservedStock += part.quantity * shipment.shipmentQuantity;
                 }
             }
@@ -506,40 +506,66 @@ class InventoryLogic {
      * DBアクセスを3回のみに抑え、注残在庫もメモリ上で計算する
      * @returns {Promise<Array>} 部品・在庫・注残在庫の結合データ
      */
+    /**
+     * 判定（現場用）: まだ数えていない部品は「箱を確認」、
+     * 数えた部品は 残り＋発注残 と 今後必要な数 を比べて「足りる」か「○個不足」
+     * @returns {{kind: 'check'|'ok'|'short', short: number}}
+     */
+    static judge(count, stock, onOrder, required) {
+        if (!count) return { kind: 'check', short: 0 };
+        const short = (Number(required) || 0) - ((Number(stock) || 0) + (Number(onOrder) || 0));
+        return short > 0 ? { kind: 'short', short } : { kind: 'ok', short: 0 };
+    }
+
     async getAllInventoryBulk() {
-        const [parts, allInventory, allShipments, allCounts] = await Promise.all([
+        const [parts, allInventory, allShipments, allCounts, allOrders] = await Promise.all([
             this.db.getAll('parts'),
             this.db.getAll('inventory'),
             this.db.getAll('shipmentSchedules'),
-            this.db.getAll('partCounts')
+            this.db.getAll('partCounts'),
+            this.db.getAll('purchaseOrders')
         ]);
         const countMap = new Map(allCounts.map(c => [c.partCode, c]));
+        // 発注残 = 発注済みでまだ届いていない数（数量 × 部品換算）
+        const onOrderMap = PurchaseManager.pendingByPart(allOrders);
 
         // 在庫をpartCodeキーのMapに変換
         const inventoryMap = new Map(allInventory.map(inv => [inv.partCode, inv.currentStock]));
 
-        // 出荷予定を製品コード別に合計（取消・完了・出荷日が過ぎたものは除く）
+        // 出荷予定を製品コード別に合計（取消・完了は除く。出荷日を過ぎた遅れも含め、遅れの分は別にも数える）
         const shipmentTotalByProduct = new Map();
-        for (const s of allShipments.filter(x => isActiveShipment(x) && isUpcomingShipment(x))) {
-            shipmentTotalByProduct.set(s.productCode, (shipmentTotalByProduct.get(s.productCode) || 0) + s.shipmentQuantity);
+        const overdueByProduct = new Map();
+        for (const s of allShipments.filter(x => isActiveShipment(x))) {
+            const q = Number(s.shipmentQuantity) || 0;
+            shipmentTotalByProduct.set(s.productCode, (shipmentTotalByProduct.get(s.productCode) || 0) + q);
+            if (isOverdueShipment(s)) overdueByProduct.set(s.productCode, (overdueByProduct.get(s.productCode) || 0) + q);
         }
 
-        // partCodeごとの引当数を計算（同一partCodeが複数製品にまたがる場合も考慮）
+        // partCodeごとの必要数（今後必要な数。同一partCodeが複数製品にまたがる場合はほかの製品で使う分も足す）
         const reservedByPartCode = new Map();
+        const overdueByPartCode = new Map();
         for (const part of parts) {
-            const shipmentQty = shipmentTotalByProduct.get(part.productCode) || 0;
-            const reserved = part.quantity * shipmentQty;
+            const use = Number(part.quantity) || 0;
+            const reserved = use * (shipmentTotalByProduct.get(part.productCode) || 0);
+            const overdue = use * (overdueByProduct.get(part.productCode) || 0);
             reservedByPartCode.set(part.partCode, (reservedByPartCode.get(part.partCode) || 0) + reserved);
+            overdueByPartCode.set(part.partCode, (overdueByPartCode.get(part.partCode) || 0) + overdue);
         }
 
         return parts.map(part => {
             const currentStock = inventoryMap.get(part.partCode) || 0;
             const reserved = reservedByPartCode.get(part.partCode) || 0;
+            const count = countMap.get(part.partCode) || null;   // 数えた記録（無ければ未確認）
+            const onOrder = onOrderMap.get(part.partCode) || 0;
             return {
                 ...part,
                 currentStock,
                 orderRemaining: currentStock - reserved,
-                count: countMap.get(part.partCode) || null   // 数えた記録（無ければ未確認）
+                required: reserved,                                 // 今後必要な数（ほかの製品の分・遅れも含む）
+                overdueRequired: overdueByPartCode.get(part.partCode) || 0,
+                onOrder,                                            // 発注済みで未入荷の数
+                count,
+                judge: InventoryLogic.judge(count, currentStock, onOrder, reserved)
             };
         });
     }
