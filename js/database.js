@@ -32,6 +32,8 @@ const DB_STORE_DEFS = {
     shipmentChangeLog: { keyPath: 'id',           indexes: { orderNo: 'orderNo', at: 'at' } },
     // 部品を数えた記録（部品ごとに最新の1件）。在庫データとは別に持つ（到着・出荷で在庫を書き換えても消えないように）
     partCounts:        { keyPath: 'partCode',     indexes: { countedAt: 'countedAt' } },
+    // 発注依頼（現場 → 承認 → 発注 → 到着）
+    purchaseRequests:  { keyPath: 'id',           indexes: { partCode: 'partCode', status: 'status' } },
     appSettings:       { keyPath: 'key',          indexes: {} }
 };
 

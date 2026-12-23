@@ -16,6 +16,8 @@ async function initApp() {
         // UI初期化
         await uiManager.init();
         console.log('✅ UI初期化完了');
+        // 発注の担当者が決まっていれば、担当者以外には「発注管理」を出さない
+        await uiManager.refreshRoleUI();
 
         // SearchManager初期化
         window.searchManager = new SearchManager(db);

@@ -1584,3 +1584,62 @@ body {
 @media (max-width: 700px) {
     .pd-summary { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* 発注依頼 */
+.rq-modal {
+    max-width: 960px;
+    width: calc(100vw - 32px);
+}
+.rq-table-wrap {
+    max-height: 50vh;
+    overflow: auto;
+}
+.rq-table td.num,
+.rq-table th.num {
+    text-align: right;
+}
+.rq-table .rq-box {
+    width: 130px;
+    padding: 0.25rem 0.5rem;
+}
+.rq-table .rq-qty {
+    width: 90px;
+    padding: 0.25rem 0.5rem;
+}
+.rq-dup-row td {
+    padding-top: 0;
+    border-top: none;
+}
+.rq-dup {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: rgba(245, 158, 11, 0.2);
+    font-size: 0.85rem;
+}
+.rq-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.rq-bulk {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: var(--spacing-sm);
+}
+.rq-ec {
+    padding: 0 6px;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    font-size: 0.75rem;
+}
+.rq-ops {
+    white-space: nowrap;
+}
+.rq-ops .btn {
+    margin: 2px 0;
+}

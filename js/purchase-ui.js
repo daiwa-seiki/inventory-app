@@ -111,12 +111,14 @@
       const orders = (await this._pm().getOrders())
         .filter(o => !keyword || FuzzyMatch.has([o.vendorName, o.vendorOrderNo, o.memo, o.orderedBy,
           ...(o.lines || []).flatMap(l => [l.itemName, l.description, l.partCode])].join(' '), keyword))
-        .sort((a, b) => String(b.orderDate).localeCompare(String(a.orderDate)) || (b.createdAt || 0) - (a.createdAt || 0));
+        .sort((a, b) => String(b.orderDate || b.arrivedDate || '').localeCompare(String(a.orderDate || a.arrivedDate || '')) || (b.createdAt || 0) - (a.createdAt || 0));
       container.innerHTML = `
         <div class="po-toolbar">
           <input type="search" id="po-history-search" class="form-input" style="max-width:320px;"
             placeholder="購入先・品目・部品番号・注文番号で検索" value="${esc(keyword)}" />
           <button class="btn btn-primary" onclick="uiManager.openPurchaseOrderModal()">＋ 新しい発注を記録</button>
+          <input type="file" id="po-mjs-input" accept=".csv" style="display:none;" />
+          <button class="btn btn-secondary" onclick="document.getElementById('po-mjs-input').click()" title="MJSの仕入明細（CSV）から、過去の発注（到着済み）を取り込みます。在庫は増やしません">📥 MJS仕入明細の取込</button>
         </div>
         <div class="table-container">
           <table class="data-table po-table">
@@ -143,10 +145,15 @@
                     <button class="btn btn-sm btn-secondary" onclick="uiManager.openPurchaseOrderModal(null, '${esc(o.id)}')">開く</button>
                   </td>
                 </tr>`; }).join('')}
-              ${orders.length === 0 ? `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">${k ? '見つかりません' : '発注履歴はありません'}</td></tr>` : ''}
+              ${orders.length === 0 ? `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">${keyword ? '見つかりません' : '発注履歴はありません'}</td></tr>` : ''}
             </tbody>
           </table>
         </div>`;
+      document.getElementById('po-mjs-input')?.addEventListener('change', async (e) => {
+        const f = e.target.files?.[0];
+        e.target.value = '';
+        if (f) await this.importMjsPurchaseFile(f);
+      });
       const box = document.getElementById('po-history-search');
       let t;
       box?.addEventListener('input', () => {
@@ -163,6 +170,22 @@
     // ─────────────────────────────────────────────
     // 購入品（買う物ごとに、過去の発注をまとめて見る）
     // ─────────────────────────────────────────────
+    /** MJSの仕入明細（CSV）を取り込む */
+    async importMjsPurchaseFile(file) {
+      try {
+        const text = ExcelManager.decodeCsvText(await file.arrayBuffer());
+        const r = await this._pm().importMjsPurchases(text, this._userName());
+        this.showAlert(`MJSの仕入明細を取り込みました: 伝票 ${r.orders}件（明細 ${r.lines}行、うち部品マスタの部品 ${r.linkedParts}行）` +
+          (r.duplicates ? `<br>取込済みのため除外: ${r.duplicates}行` : '') +
+          (r.skippedLines ? `<br>取り込まなかった行（差額・数量0・仕入以外など）: ${r.skippedLines}行` : '') +
+          '<br>※ 過去の到着として記録したので、在庫は増やしていません');
+        await this.loadPurchaseHistory();
+      } catch (e) {
+        console.error('MJS仕入明細の取込に失敗:', e);
+        this.showAlert('取込に失敗しました: ' + esc(e.message), 'error');
+      }
+    },
+
     async loadPurchaseItems(keyword = this._poItemKeyword || '') {
       this._poItemKeyword = keyword;
       const container = document.getElementById('order-subtab-content');
@@ -193,7 +216,7 @@
                   <td>${lastJpy != null ? `${yen(lastJpy)} / ${esc(r.last.line.unit || '個')}` : '-'}</td>
                   <td>${r.cheapest ? `${yen(r.cheapest.jpy)} / ${esc(r.cheapest.line.unit || '個')}<div class="po-muted">${esc(r.cheapest.order.vendorName || '')}（${esc(r.cheapest.order.orderDate)}）</div>` : '-'}</td>
                 </tr>`; }).join('')}
-              ${rows.length === 0 ? `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">${k ? '見つかりません' : 'まだ購入品はありません。「発注残」タブから発注を記録すると作られます'}</td></tr>` : ''}
+              ${rows.length === 0 ? `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">${keyword ? '見つかりません' : 'まだ購入品はありません。「発注残」タブから発注を記録すると作られます'}</td></tr>` : ''}
             </tbody>
           </table>
         </div>`;
@@ -597,7 +620,7 @@
       q('#po-delete')?.addEventListener('click', async () => {
         const added = (editing.lines || []).some(l => l.stockAdded && l.partCode);
         if (!confirm(`この注文を削除しますか？${added ? '\n（到着で足した在庫は元に戻りません。必要なら在庫画面で直してください）' : ''}`)) return;
-        await this._pm().deleteOrder(editing.id);
+        await this._pm().deleteOrder(editing.id, this._userName());
         overlay.remove();
         this.showAlert('注文を削除しました');
         await this.loadOrder();
