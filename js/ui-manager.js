@@ -649,23 +649,29 @@ class UIManager {
         <button class="btn btn-sm btn-primary" data-product-code="${esc(productCode)}"
           onclick="uiManager.showCountDialog(this.dataset.productCode)">🔢 この製品の部品を数える</button>
         <span class="count-summary">数えた部品 ${counted} / ${items.length}点</span>
+        <button class="btn btn-sm btn-accent" style="margin-left: auto;" data-product-code="${esc(productCode)}"
+          onclick="uiManager.requestCheckedParts(this.dataset.productCode)">📝 チェックした部品を発注依頼</button>
       </div>
       <div class="table-container" style="padding: 0 16px 16px;">
         <table class="data-table inv-table">
           <thead>
             <tr>
+              <th title="チェックした部品をまとめて発注依頼できます"><input type="checkbox" class="rq-check-all"
+                onchange="this.closest('table').querySelectorAll('.rq-check').forEach(x => { x.checked = this.checked; })" /></th>
               <th>部品番号</th>
               <th>部品名</th>
               <th title="数えた数（数えた日と人）。まだ数えていない部品は「未確認」">残り</th>
               <th title="出荷予定（遅れも含む）× 使用数。ほかの製品で使う分も含む">今後必要</th>
               <th title="発注済みでまだ届いていない数">発注残</th>
+              <th title="発注依頼を出して、まだ発注されていない件数">依頼中</th>
               <th>判定</th>
-              <th>発注</th>
+              <th>発注依頼</th>
             </tr>
           </thead>
           <tbody>
             ${items.map(i => `
                 <tr>
+                  <td><input type="checkbox" class="rq-check" data-part-code="${esc(i.partCode)}" /></td>
                   <td>${esc(i.partCode)} ${this._partUsageButton(i.partCode, i.productCode || productCode)}</td>
                   <td>
                     <button class="inv-part-link" type="button" data-part-code="${esc(i.partCode)}" data-product-code="${esc(i.productCode || productCode)}"
@@ -687,8 +693,10 @@ class UIManager {
                   </td>
                   <td class="num">${(i.required || 0).toLocaleString('ja-JP')}${i.overdueRequired ? `<div class="inv-sub">うち遅れ ${i.overdueRequired.toLocaleString('ja-JP')}</div>` : ''}</td>
                   <td class="num">${(i.onOrder || 0).toLocaleString('ja-JP')}</td>
+                  <td class="num">${i.requested ? `${i.requested.n}件${i.requested.qty ? `<div class="inv-sub">${i.requested.qty.toLocaleString('ja-JP')}個</div>` : ''}` : '-'}</td>
                   <td>${this._judgeHtml(i.judge)}</td>
-                  <td><button class="btn btn-sm btn-accent" onclick="uiManager.showOrderModal(${i.id})">📦 発注</button></td>
+                  <td><button class="btn btn-sm btn-accent" data-product-code="${esc(i.productCode || productCode)}" data-part-code="${esc(i.partCode)}"
+                    onclick="uiManager.showRequestDialog(this.dataset.productCode, [this.dataset.partCode])">📝 依頼</button></td>
                 </tr>
               `).join('')}
           </tbody>
@@ -753,7 +761,7 @@ class UIManager {
         lines.push({ o, l, qty, yieldN, pieces: qty * yieldN, days, price: PurchaseManager.unitPriceJPY(o, l) });
       }
     }
-    lines.sort((a, b) => String(b.o.orderDate || '').localeCompare(String(a.o.orderDate || '')) || (b.o.createdAt || 0) - (a.o.createdAt || 0));
+    lines.sort((a, b) => String(b.o.orderDate || b.o.arrivedDate || '').localeCompare(String(a.o.orderDate || a.o.arrivedDate || '')) || (b.o.createdAt || 0) - (a.o.createdAt || 0));
     const onOrder = lines.filter(x => x.o.status === '発注済').reduce((a, x) => a + x.pieces, 0);
     const judge = InventoryLogic.judge(counts, stock, onOrder, required);
     const leadDays = lines.map(x => x.days).filter(d => d !== null && d >= 0);
@@ -1660,7 +1668,7 @@ class UIManager {
 
   // 発注管理をロード（サブタブ切り替え）
   async loadOrder() {
-    if (!this._orderSubTab) this._orderSubTab = 'recommend';
+    if (!this._orderSubTab) this._orderSubTab = 'requests';
     const screen = document.getElementById('order-screen');
 
     const mkBtn = (id, label, active) => `
@@ -1675,6 +1683,7 @@ class UIManager {
         <h2 class="section-title">📦 発注管理</h2>
       </div>
       <div style="display: flex; gap: 0; border-bottom: 2px solid var(--border); margin-bottom: var(--spacing-md);">
+        ${mkBtn('subtab-order-requests', '📝 発注依頼', this._orderSubTab === 'requests')}
         ${mkBtn('subtab-order-recommend', '📋 発注推奨', this._orderSubTab === 'recommend')}
         ${mkBtn('subtab-order-pending', '📋 発注残', this._orderSubTab === 'pending')}
         ${mkBtn('subtab-order-history', '📦 発注履歴', this._orderSubTab === 'history')}
@@ -1683,6 +1692,10 @@ class UIManager {
       <div id="order-subtab-content"></div>
     `;
 
+    document.getElementById('subtab-order-requests')?.addEventListener('click', () => {
+      this._orderSubTab = 'requests';
+      this.loadOrder();
+    });
     document.getElementById('subtab-order-recommend')?.addEventListener('click', () => {
       this._orderSubTab = 'recommend';
       this.loadOrder();
@@ -1703,7 +1716,9 @@ class UIManager {
     // 以前の発注記録（orderRecords）を新しい発注記録へ（1回だけ）
     await this.ensurePurchaseMigration();
 
-    if (this._orderSubTab === 'recommend') {
+    if (this._orderSubTab === 'requests') {
+      await this.loadPurchaseRequests();
+    } else if (this._orderSubTab === 'recommend') {
       await this.loadOrderRecommendations();
     } else if (this._orderSubTab === 'pending') {
       await this.loadPurchasePending();
@@ -1719,15 +1734,18 @@ class UIManager {
     const container = document.getElementById('order-subtab-content');
     container.innerHTML = '<div class="loading"></div>';
 
-    const [parts, allInventory, allShipments, allOrders, suppliers] = await Promise.all([
+    const [parts, allInventory, allShipments, allOrders, suppliers, allCounts] = await Promise.all([
       this.db.getAll('parts'),
       this.db.getAll('inventory'),
       this.db.getAll('shipmentSchedules'),
       this.db.getAll('purchaseOrders'),
-      this.db.getAll('suppliers')
+      this.db.getAll('suppliers'),
+      this.db.getAll('partCounts')
     ]);
 
-    const inventoryMap = new Map(allInventory.map(i => [i.partCode, i.currentStock]));
+    // まだ数えていない部品は、在庫0として計算する（参考値）
+    const countedSet = new Set(allCounts.map(c => c.partCode));
+    const inventoryMap = new Map(allInventory.map(i => [i.partCode, countedSet.has(i.partCode) ? i.currentStock : 0]));
     const supplierMap  = new Map(suppliers.map(s => [s.supplierCode, s]));
 
     // 発注残 = まだ届いていない注文の明細（対象部品ごとに 数量 × 部品換算）
@@ -1765,6 +1783,7 @@ class UIManager {
           materialYield:     part.materialYield     || 0,
           materialMemo:      part.materialMemo      || '',
           safetyStock, currentStock, pendingOrder,
+          unconfirmed: !countedSet.has(part.partCode),
           required: 0,
           partId: part.id
         });
@@ -1806,6 +1825,7 @@ class UIManager {
     container.innerHTML = `
       <div class="alert alert-info" style="margin-bottom: var(--spacing-md);">
         💡 出荷予定に基づく発注推奨です。発注数を確認・修正してから「発注する」を押してください。
+        まだ数えていない部品（未確認）は、在庫0として計算した参考値です。
       </div>
       <div class="table-container">
         <table class="data-table">
@@ -1829,7 +1849,7 @@ class UIManager {
                 </td>
                 <td>${r.orderMethod ? `${methodIcon(r.orderMethod)} ${r.orderMethod}` : '-'}</td>
                 <td>${r.supplier ? r.supplier.supplierName : (r.supplierCode || '-')}</td>
-                <td>${r.currentStock.toLocaleString('ja-JP')}</td>
+                <td>${r.unconfirmed ? '<span class="count-badge count-none" title="まだ数えていないので、在庫0として計算した参考値です">未確認</span><div class="inv-sub">在庫0で計算（参考値）</div>' : r.currentStock.toLocaleString('ja-JP')}</td>
                 <td>${r.pendingOrder.toLocaleString('ja-JP')}</td>
                 <td>${r.required.toLocaleString('ja-JP')}</td>
                 <td class="${r.shortage > 0 ? 'text-danger' : ''}" style="font-weight:600;">

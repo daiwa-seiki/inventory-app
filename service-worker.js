@@ -2,7 +2,7 @@
 // 方針: 常にサーバーの最新ファイルを使う（ネットワーク優先）。
 //       サーバーに繋がらない時だけ、前回のファイルで画面を表示する。
 //       データ（/api/）はキャッシュしない。
-const CACHE_NAME = 'inventory-management-v20';
+const CACHE_NAME = 'inventory-management-v21';
 const urlsToCache = [
     './',
     './index.html',
@@ -19,6 +19,7 @@ const urlsToCache = [
     './js/order-manager.js',
     './js/purchase-manager.js',
     './js/purchase-ui.js',
+    './js/order-request.js',
     './js/config.js',
     './js/sharepoint-transport.js',
     './js/vendor/msal-browser.min.js'

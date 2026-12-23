@@ -21,6 +21,8 @@
  */
 
 const PURCHASE_KINDS = ['材料', '外注加工品', '市販品'];
+// 発注依頼の状態: 依頼中 → 承認 → 発注済 → 到着済（差戻しは依頼した人が直して再依頼、または取消）
+const REQUEST_STATUS = { REQUESTED: '依頼中', APPROVED: '承認', RETURNED: '差戻し', ORDERED: '発注済', ARRIVED: '到着済', CANCELED: '取消' };
 const PURCHASE_METHODS = ['通販', 'FAX', 'メール', '海外外注', 'その他'];
 const PURCHASE_STATUS = { ORDERED: '発注済', ARRIVED: '到着済', CANCELED: '取消' };
 const PURCHASE_CURRENCIES = ['JPY', 'USD', 'CNY'];
@@ -133,6 +135,16 @@ class PurchaseManager {
         return best;
     }
 
+    /** ECで買うものか（仕入先か部品の発注方法が「通販」） */
+    static isEC(part, supplier) {
+        return (supplier?.defaultOrderMethod === '通販') || (part?.orderMethod === '通販');
+    }
+
+    /** 依頼の記録に1行足したもの（誰がいつ何をしたか） */
+    static withLog(req, action, by, note = '') {
+        return { ...req, log: [...(req.log || []), { at: Date.now(), by: by || '', action, note }] };
+    }
+
     /** 部品ごとの発注残（未到着の明細の 数量 × 部品換算） */
     static pendingByPart(orders) {
         const map = new Map();
@@ -221,6 +233,16 @@ class PurchaseManager {
         if (data.currency !== 'JPY') data.fxRate = PurchaseManager.rateOf(data) || '';
         else data.fxRate = 1;
         ops.push({ op: 'put', store: 'purchaseOrders', data });
+        // 発注依頼から作った注文なら、その依頼を「発注済」にする（承認済みのものだけ）
+        if (Array.isArray(data.requestIds) && data.requestIds.length) {
+            const reqs = await this.db.getAll('purchaseRequests');
+            for (const r of reqs) {
+                if (!data.requestIds.includes(r.id) || r.status !== REQUEST_STATUS.APPROVED) continue;
+                ops.push({ op: 'put', store: 'purchaseRequests', data: PurchaseManager.withLog(
+                    { ...r, status: REQUEST_STATUS.ORDERED, orderId: data.id, orderedBy: userName, orderedAt: now, updatedAt: now },
+                    '発注', userName, data.vendorName || '') });
+            }
+        }
         await this.db.batch(ops);
         return data;
     }
@@ -282,6 +304,7 @@ class PurchaseManager {
             op: 'put', store: 'purchaseOrders',
             data: { ...order, lines, status: PURCHASE_STATUS.ARRIVED, arrivedDate, updatedAt: now, updatedBy: userName }
         });
+        ops.push(...await this._requestOpsForOrder(orderId, REQUEST_STATUS.ARRIVED, '到着', userName));
         await this.db.batch(ops);
         return { added, skipped, covered };
     }
@@ -289,11 +312,152 @@ class PurchaseManager {
     async setStatus(orderId, status, userName = '') {
         const order = await this.db.get('purchaseOrders', orderId);
         if (!order) throw new Error('注文が見つかりません');
-        await this.db.put('purchaseOrders', { ...order, status, updatedAt: Date.now(), updatedBy: userName });
+        const ops = [{ op: 'put', store: 'purchaseOrders', data: { ...order, status, updatedAt: Date.now(), updatedBy: userName } }];
+        // 注文を取り消したら、その注文の発注依頼は「承認」（発注待ち）に戻す
+        if (status === PURCHASE_STATUS.CANCELED) ops.push(...await this._requestOpsForOrder(orderId, REQUEST_STATUS.APPROVED, '注文の取消で発注待ちに戻す', userName));
+        await this.db.batch(ops);
     }
 
-    async deleteOrder(orderId) {
-        await this.db.delete('purchaseOrders', orderId);
+    async deleteOrder(orderId, userName = '') {
+        await this.db.batch([
+            { op: 'delete', store: 'purchaseOrders', key: orderId },
+            ...await this._requestOpsForOrder(orderId, REQUEST_STATUS.APPROVED, '注文の削除で発注待ちに戻す', userName)
+        ]);
+    }
+
+    /**
+     * MJS の仕入明細（CSV）から、過去の発注（到着済み）を取り込む
+     *  - 1つの伝票NO（仕入先ごと）を1件の注文にし、行NOごとに明細を作る。同じ伝票はもう一度取り込まない
+     *  - 到着日 = 発行日。発注日はこのCSVに無いので空（日数は出ない）
+     *  - 商品ｺｰﾄﾞが部品マスタにあれば、その部品の発注として部品番号を付ける
+     *  - 「原材料コードなし」の行は商品摘要を品名にする。差額（端数調整）の行・数量0以下・仕入以外の行は取り込まない
+     *  - 単価は税抜で持つ（内税の行は 金額−消費税等 を数量で割る）
+     *  - 過去の到着なので在庫は増やさない（stockAdded: true）
+     * @param {string} csvText
+     * @param {string} userName
+     * @returns {Promise<{orders: number, lines: number, skippedLines: number, duplicates: number, linkedParts: number}>}
+     */
+    async importMjsPurchases(csvText, userName = '') {
+        const rows = PurchaseManager._parseCsv(csvText);
+        if (rows.length < 2) throw new Error('CSVにデータがありません');
+        const head = rows[0].map(h => String(h).trim());
+        const detail = head.indexOf('【明細】');
+        // 見出しが伝票と明細の両方にあるものは、【明細】より後ろを使う
+        const col = (name, after = false) => {
+            if (after && detail >= 0) return head.findIndex((h, i) => i > detail && h === name);
+            return head.indexOf(name);
+        };
+        const C = {
+            vendorCode: col('仕入先ｺｰﾄﾞ'), vendorName: col('仕入先名'), date: col('発行日'), slip: col('伝票NO'),
+            red: col('赤伝'), lineNo: col('行NO', true), trade: col('取引区分名', true), code: col('商品ｺｰﾄﾞ', true),
+            name: col('商品名', true), memo: col('商品摘要', true), lineMemo: col('明細備考', true), qty: col('数量', true),
+            unit: col('単位名', true), price: col('仕入単価', true), amount: col('仕入金額', true), tax: col('消費税等', true),
+            taxKind: col('課税区分', true)
+        };
+        const missing = ['vendorName', 'date', 'slip', 'code', 'name', 'qty', 'price'].filter(k => C[k] < 0);
+        if (missing.length) throw new Error('MJSの仕入明細の形式ではありません（必要な列が見つかりません）');
+
+        const [parts, items, orders] = await Promise.all([this.db.getAll('parts'), this.getItems(), this.getOrders()]);
+        const partByCode = new Map(parts.map(p => [p.partCode, p]));
+        const existing = new Set(orders.map(o => o.id));
+        const itemByName = new Map(items.map(i => [PurchaseManager.nameKey(i.name), i]));
+        const v = (r, i) => (i >= 0 ? String(r[i] ?? '').trim() : '');
+        const toDate = (d) => {
+            const m = String(d).match(/(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})/);
+            return m ? `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` : '';
+        };
+        const now = Date.now();
+        const byOrder = new Map();
+        const stat = { orders: 0, lines: 0, skippedLines: 0, duplicates: 0, linkedParts: 0 };
+        const newItems = [];
+
+        for (const r of rows.slice(1)) {
+            if (!r.length || !v(r, C.slip)) continue;
+            const id = `MJS_${v(r, C.vendorCode) || 'X'}_${v(r, C.slip)}`;
+            if (existing.has(id)) { stat.duplicates++; continue; }
+            const qty = PurchaseManager.num(v(r, C.qty));
+            const code = v(r, C.code);
+            const memo = v(r, C.memo);
+            const noCode = /^WOMC/i.test(code) || /原材料コードなし/.test(v(r, C.name));
+            if ((C.trade >= 0 && v(r, C.trade) && v(r, C.trade) !== '仕入') || v(r, C.red) || !(qty > 0) ||
+                (noCode && (!memo || memo === '差額'))) { stat.skippedLines++; continue; }
+
+            const name = noCode ? memo : v(r, C.name);
+            const amount = PurchaseManager.num(v(r, C.amount));
+            const tax = PurchaseManager.num(v(r, C.tax));
+            const unitPrice = v(r, C.taxKind) === '内税' && amount > 0
+                ? Math.round(((amount - tax) / qty) * 100) / 100
+                : PurchaseManager.num(v(r, C.price));
+            const part = !noCode ? partByCode.get(code) : null;
+            if (part) stat.linkedParts++;
+
+            let item = itemByName.get(PurchaseManager.nameKey(name));
+            if (!item) {
+                item = { id: PurchaseManager.newId('PI'), kind: part ? '市販品' : '材料', name, unit: v(r, C.unit) || '', note: '', createdAt: now, createdBy: userName };
+                itemByName.set(PurchaseManager.nameKey(name), item);
+                newItems.push(item);
+            }
+            if (!byOrder.has(id)) {
+                const date = toDate(v(r, C.date));
+                byOrder.set(id, {
+                    id, source: 'MJS', vendorName: v(r, C.vendorName), vendorCode: v(r, C.vendorCode),
+                    vendorOrderNo: v(r, C.slip), orderDate: '', arrivedDate: date, orderedBy: '',
+                    method: '', currency: 'JPY', fxRate: 1, memo: 'MJSの仕入明細から取込', lines: [], attachments: [],
+                    status: PURCHASE_STATUS.ARRIVED, createdAt: now, createdBy: userName, updatedAt: now, updatedBy: userName
+                });
+            }
+            byOrder.get(id).lines.push({
+                lineId: `${id}_${v(r, C.lineNo) || byOrder.get(id).lines.length + 1}`,
+                itemId: item.id, itemName: name, itemKind: item.kind,
+                description: v(r, C.lineMemo),
+                url: '', qty, unit: v(r, C.unit) || '', unitPrice,
+                partCode: part ? code : '', mjsCode: noCode ? '' : code, yield: 1, drawingRev: '',
+                receivedQty: qty, stockAdded: true
+            });
+            stat.lines++;
+        }
+        const ops = [
+            ...newItems.map(i => ({ op: 'put', store: 'purchaseItems', data: i })),
+            ...[...byOrder.values()].map(o => ({ op: 'put', store: 'purchaseOrders', data: o }))
+        ];
+        stat.orders = byOrder.size;
+        if (ops.length) await this.db.batch(ops);
+        return stat;
+    }
+
+    /** CSV を行の配列にする（ダブルクォートで囲んだカンマ・改行に対応） */
+    static _parseCsv(text) {
+        const rows = [];
+        let row = [], cell = '', q = false;
+        const t = String(text).replace(/^\ufeff/, '');
+        for (let i = 0; i < t.length; i++) {
+            const c = t[i];
+            if (q) {
+                if (c === '"') { if (t[i + 1] === '"') { cell += '"'; i++; } else q = false; }
+                else cell += c;
+            } else if (c === '"') q = true;
+            else if (c === ',') { row.push(cell); cell = ''; }
+            else if (c === '\n' || c === '\r') {
+                if (c === '\r' && t[i + 1] === '\n') i++;
+                row.push(cell); cell = '';
+                if (row.some(x => x !== '')) rows.push(row);
+                row = [];
+            } else cell += c;
+        }
+        row.push(cell);
+        if (row.some(x => x !== '')) rows.push(row);
+        return rows;
+    }
+
+    /** ある注文につながっている発注依頼の状態を変える操作 */
+    async _requestOpsForOrder(orderId, status, action, userName) {
+        const now = Date.now();
+        return (await this.db.getAll('purchaseRequests'))
+            .filter(r => r.orderId === orderId && r.status !== status && r.status !== REQUEST_STATUS.CANCELED)
+            .map(r => ({
+                op: 'put', store: 'purchaseRequests', data: PurchaseManager.withLog(
+                    { ...r, status, ...(status === REQUEST_STATUS.APPROVED ? { orderId: '' } : {}), updatedAt: now }, action, userName)
+            }));
     }
 
     /**

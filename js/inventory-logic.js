@@ -518,13 +518,23 @@ class InventoryLogic {
     }
 
     async getAllInventoryBulk() {
-        const [parts, allInventory, allShipments, allCounts, allOrders] = await Promise.all([
+        const [parts, allInventory, allShipments, allCounts, allOrders, allRequests] = await Promise.all([
             this.db.getAll('parts'),
             this.db.getAll('inventory'),
             this.db.getAll('shipmentSchedules'),
             this.db.getAll('partCounts'),
-            this.db.getAll('purchaseOrders')
+            this.db.getAll('purchaseOrders'),
+            this.db.getAll('purchaseRequests')
         ]);
+        // 依頼中（承認待ち・発注待ち）の発注依頼を部品ごとに数える
+        const requestMap = new Map();
+        for (const r of allRequests) {
+            if (r.status !== REQUEST_STATUS.REQUESTED && r.status !== REQUEST_STATUS.APPROVED) continue;
+            const e = requestMap.get(r.partCode) || { n: 0, qty: 0 };
+            e.n++;
+            e.qty += Number(r.qty) || 0;
+            requestMap.set(r.partCode, e);
+        }
         const countMap = new Map(allCounts.map(c => [c.partCode, c]));
         // 発注残 = 発注済みでまだ届いていない数（数量 × 部品換算）
         const onOrderMap = PurchaseManager.pendingByPart(allOrders);
@@ -564,6 +574,7 @@ class InventoryLogic {
                 required: reserved,                                 // 今後必要な数（ほかの製品の分・遅れも含む）
                 overdueRequired: overdueByPartCode.get(part.partCode) || 0,
                 onOrder,                                            // 発注済みで未入荷の数
+                requested: requestMap.get(part.partCode) || null,   // 依頼中（承認待ち・発注待ち）の件数と数
                 count,
                 judge: InventoryLogic.judge(count, currentStock, onOrder, reserved)
             };
