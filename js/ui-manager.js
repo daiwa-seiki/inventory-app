@@ -546,7 +546,8 @@ class UIManager {
           </div>
         </div>
         <p style="color: var(--text-muted); margin-bottom: var(--spacing-md);">
-          製品名をクリックして展開し、在庫数を直接入力してEnterキーで更新できます。
+          製品名をクリックして展開します。数えたら「🔢 この製品の部品を数える」から入力してください（まだ数えていない部品は「未確認」と表示されます）。
+          在庫数の欄に直接入力して修正することもできます（この場合は「確認済み」にはなりません）。
         </p>
         <div id="inventory-accordion">${accordionHTML}</div>
       </div>
@@ -641,7 +642,14 @@ class UIManager {
    */
   _renderInventoryTable(items) {
     const productCode = items[0]?.productCode;
+    const esc = (t) => this._escNote(t);
+    const counted = items.filter(i => i.count).length;
     return `
+      <div class="count-bar">
+        <button class="btn btn-sm btn-primary" data-product-code="${esc(productCode)}"
+          onclick="uiManager.showCountDialog(this.dataset.productCode)">🔢 この製品の部品を数える</button>
+        <span class="count-summary">数えた部品 ${counted} / ${items.length}点</span>
+      </div>
       <div class="table-container" style="padding: 0 16px 16px;">
         <table class="data-table">
           <thead>
@@ -665,7 +673,7 @@ class UIManager {
                   <td>
                     <input
                       type="number"
-                      class="form-input"
+                      class="form-input ${i.count ? '' : 'stock-unconfirmed'}"
                       style="width: 120px; display: inline-block; padding: 0.25rem 0.5rem;"
                       value="${i.currentStock}"
                       data-part-code="${i.partCode}"
@@ -673,6 +681,7 @@ class UIManager {
                       onkeydown="if(event.key === 'Enter' && !event.isComposing) { event.preventDefault(); event.target.blur(); }"
                       onblur="uiManager.handleStockInput(event)"
                     />
+                    ${this._countStatusHtml(i.count)}
                   </td>
                   <td class="${orderRemainingClass}">${i.orderRemaining.toLocaleString('ja-JP')}</td>
                   <td>${ModelUtils.formatCurrency(i.unitCost)}</td>
@@ -685,6 +694,205 @@ class UIManager {
         </table>
       </div>
     `;
+  }
+
+  /** 数えた記録の表示（確認済みなら日付と人、まだなら「未確認」） */
+  _countStatusHtml(count) {
+    if (!count) return '<span class="count-badge count-none" title="まだ数えていません。数字は記録上の値です">未確認</span>';
+    const d = new Date(count.countedAt);
+    const when = `${d.getMonth() + 1}/${d.getDate()}`;
+    const detail = `数えた数 ${count.countedQty}` + (count.unshippedAdd ? ` ＋ 未出荷分 ${count.unshippedAdd}` : '') +
+      `（${ModelUtils.formatDateTime(count.countedAt)} ${count.countedBy || ''}）`;
+    return `<span class="count-badge count-done" title="${this._escNote(detail)}">確認 ${when} ${this._escNote(count.countedBy || '')}</span>`;
+  }
+
+  /**
+   * 部品を数える画面（在庫管理で製品を開いたところから）
+   *  - 数えた部品だけ入力する（空欄は飛ばす）。今と同じ数や0でも、入力すれば「確認済み」
+   *  - 完成済みでまだ出荷していない台数を入れると、その分の部品（台数 × 使用数）を足して在庫として記録する
+   *    （あとで出荷を取り込んだとき、使った分が二重に引かれないように）
+   *  - 共通部品は、その部品を使うほかの製品の完成済み・未出荷の分も足す
+   */
+  async showCountDialog(productCode) {
+    const esc = (t) => this._escNote(t);
+    const product = (this._inventoryData || []).find(p => p.productCode === productCode);
+    if (!product) return;
+
+    // 部品番号ごとに1行（同じ部品が2行あれば使用数を合計）
+    const rows = [];
+    const byCode = new Map();
+    for (const i of product.items) {
+      if (byCode.has(i.partCode)) { byCode.get(i.partCode).use += Number(i.quantity) || 0; continue; }
+      const r = { partCode: i.partCode, partName: i.partName, use: Number(i.quantity) || 0, currentStock: i.currentStock, count: i.count };
+      byCode.set(i.partCode, r);
+      rows.push(r);
+    }
+    // 共通部品を使うほかの製品（未出荷台数をここで聞く）
+    const others = new Map();
+    for (const r of rows) {
+      for (const u of this._partUsage?.get(r.partCode) || []) {
+        if (u.productCode !== productCode && !others.has(u.productCode)) others.set(u.productCode, u.productName);
+      }
+    }
+
+    document.getElementById('count-dialog')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'count-dialog';
+    overlay.className = 'modal-overlay active';
+    overlay.innerHTML = `
+      <div class="modal count-modal">
+        <div class="modal-header">
+          <h2 class="modal-title">🔢 部品を数える</h2>
+          <button class="modal-close" data-close>&times;</button>
+        </div>
+        <div style="margin-bottom: var(--spacing-sm); font-weight: 600;">${esc(product.productCode)} - ${esc(product.productName)}</div>
+        <div class="form-hint" style="margin-bottom: var(--spacing-md);">
+          数えた部品だけ入力してください（空欄は飛ばします）。今と同じ数や0でも、入力すると「確認済み」になります。
+        </div>
+
+        <div class="count-unshipped">
+          <label>この製品の、完成済みでまだ出荷していない台数
+            <input type="number" min="0" step="1" inputmode="numeric" class="form-input count-unshipped-input"
+              data-product-code="${esc(productCode)}" value="0" />
+          </label>
+          ${others.size ? `
+          <details class="count-others">
+            <summary>共通部品を使うほかの製品の、完成済み・未出荷の台数（${others.size}製品）</summary>
+            ${[...others].map(([code, name]) => `
+              <label class="count-other-row">
+                <span>${esc(code)} ${esc(name)}</span>
+                <input type="number" min="0" step="1" inputmode="numeric" class="form-input count-unshipped-input"
+                  data-product-code="${esc(code)}" value="0" />
+              </label>`).join('')}
+          </details>` : ''}
+          <div class="form-hint">今日出荷する（した）ものは含めないでください。</div>
+        </div>
+
+        <div class="table-container count-table-wrap">
+          <table class="data-table count-table">
+            <thead><tr><th>部品番号</th><th>部品名</th><th>使用数</th><th>今の記録</th><th>数えた数</th></tr></thead>
+            <tbody>
+              ${rows.map(r => `
+                <tr data-part-code="${esc(r.partCode)}">
+                  <td>${esc(r.partCode)}${(this._partUsage?.get(r.partCode)?.length || 0) > 1 ? ' <span class="count-shared" title="ほかの製品でも使う部品">共通</span>' : ''}</td>
+                  <td>${esc(r.partName)}</td>
+                  <td class="num">${r.use}</td>
+                  <td>${r.count ? `${Number(r.currentStock).toLocaleString('ja-JP')} ${this._countStatusHtml(r.count)}` : this._countStatusHtml(null)}</td>
+                  <td>
+                    <input type="number" min="0" step="1" inputmode="numeric" class="form-input count-input" placeholder="空欄＝飛ばす" />
+                  </td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+        <div style="display: flex; gap: var(--spacing-sm); align-items: center; margin-top: var(--spacing-md);">
+          <span class="count-entered" style="color: var(--text-secondary);">入力 0点</span>
+          <button class="btn btn-secondary" data-close style="margin-left: auto;">やめる</button>
+          <button class="btn btn-primary" id="count-save">保存</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+
+    const close = () => overlay.remove();
+    overlay.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', close));
+    const updateEntered = () => {
+      const n = [...overlay.querySelectorAll('.count-input')].filter(x => x.value.trim() !== '').length;
+      overlay.querySelector('.count-entered').textContent = `入力 ${n}点`;
+    };
+    overlay.querySelectorAll('.count-input').forEach(x => {
+      x.addEventListener('input', updateEntered);
+      // Enter で次の部品へ
+      x.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || e.isComposing) return;
+        e.preventDefault();
+        const all = [...overlay.querySelectorAll('.count-input')];
+        const next = all[all.indexOf(x) + 1];
+        if (next) next.focus(); else overlay.querySelector('#count-save').focus();
+      });
+    });
+
+    overlay.querySelector('#count-save').addEventListener('click', async () => {
+      const isCount = (v) => /^\d+$/.test(v);
+      // 未出荷台数
+      const unshipped = new Map();
+      for (const x of overlay.querySelectorAll('.count-unshipped-input')) {
+        const v = x.value.trim() === '' ? '0' : x.value.trim();
+        if (!isCount(v)) { this.showAlert('未出荷の台数は0以上の整数で入力してください', 'error'); x.focus(); return; }
+        unshipped.set(x.dataset.productCode, Number(v));
+      }
+      // 数えた数
+      const entries = [];
+      for (const tr of overlay.querySelectorAll('.count-table tbody tr')) {
+        const x = tr.querySelector('.count-input');
+        const v = x.value.trim();
+        if (v === '') continue;
+        if (!isCount(v)) { this.showAlert('数えた数は0以上の整数で入力してください', 'error'); x.focus(); return; }
+        entries.push({ partCode: tr.dataset.partCode, counted: Number(v) });
+      }
+      if (entries.length === 0) { this.showAlert('数えた数が入力されていません（数えた部品だけ入力してください）', 'error'); return; }
+
+      const btn = overlay.querySelector('#count-save');
+      btn.disabled = true;
+      try {
+        const n = await this._saveCounts(productCode, entries, unshipped);
+        this.showAlert(`${n}点の部品を「確認済み」にしました`, 'success');
+        close();
+        await this.loadInventory();
+      } catch (error) {
+        console.error('数えた数の保存に失敗:', error);
+        this.showAlert('保存に失敗しました: ' + error.message, 'danger');
+        btn.disabled = false;
+      }
+    });
+    overlay.querySelector('.count-input')?.focus();
+  }
+
+  /**
+   * 数えた数を保存する
+   * 在庫 = 数えた数 ＋ Σ（その部品を使う製品の 完成済み・未出荷の台数 × 使用数）
+   * @returns {Promise<number>} 保存した部品の数
+   */
+  async _saveCounts(productCode, entries, unshipped) {
+    const [inventory, partsAll] = await Promise.all([this.db.getAll('inventory'), this.db.getAll('parts')]);
+    const invMap = new Map(inventory.map(i => [i.partCode, i]));
+    const products = new Map((await this.db.getAll('products')).map(p => [p.productCode, p.productName]));
+    const user = StockHistory.currentUserName();
+    const now = Date.now();
+    const ops = [];
+    for (const { partCode, counted } of entries) {
+      // その部品を使う製品ごとの使用数（同じ製品に2行あれば合計）
+      const useBy = new Map();
+      let process = '';
+      for (const p of partsAll) {
+        if (p.partCode !== partCode) continue;
+        useBy.set(p.productCode, (useBy.get(p.productCode) || 0) + (Number(p.quantity) || 0));
+        if (p.productCode === productCode && !process) process = p.process || '';
+      }
+      let add = 0;
+      const detail = [];
+      for (const [code, use] of useBy) {
+        const n = unshipped.get(code) || 0;
+        if (n > 0 && use > 0) {
+          add += n * use;
+          detail.push(`${code}${products.get(code) ? ' ' + products.get(code) : ''} ${n}台×${use}`);
+        }
+      }
+      const inv = invMap.get(partCode);
+      const before = Number(inv?.currentStock) || 0;
+      const after = counted + add;
+      ops.push({ op: 'put', store: 'inventory', data: { ...(inv || {}), partCode, currentStock: after, updatedAt: now } });
+      ops.push({
+        op: 'put', store: 'partCounts', data: {
+          partCode, countedAt: now, countedBy: user, countedQty: counted,
+          unshippedAdd: add, unshippedDetail: detail.join('、'), stock: after, productCode
+        }
+      });
+      const reason = `数えた数 ${counted}` + (add ? ` ＋ 完成済み・未出荷の分 ${add}（${detail.join('、')}）` : '') +
+        `（${productCode} を数える）`;
+      ops.push({ op: 'add', store: 'stockHistory', data: new StockHistory(partCode, '棚卸', after - before, before, after, reason, process).toObject() });
+    }
+    await this.db.batch(ops);
+    return entries.length;
   }
 
   /**

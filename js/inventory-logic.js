@@ -507,11 +507,13 @@ class InventoryLogic {
      * @returns {Promise<Array>} 部品・在庫・注残在庫の結合データ
      */
     async getAllInventoryBulk() {
-        const [parts, allInventory, allShipments] = await Promise.all([
+        const [parts, allInventory, allShipments, allCounts] = await Promise.all([
             this.db.getAll('parts'),
             this.db.getAll('inventory'),
-            this.db.getAll('shipmentSchedules')
+            this.db.getAll('shipmentSchedules'),
+            this.db.getAll('partCounts')
         ]);
+        const countMap = new Map(allCounts.map(c => [c.partCode, c]));
 
         // 在庫をpartCodeキーのMapに変換
         const inventoryMap = new Map(allInventory.map(inv => [inv.partCode, inv.currentStock]));
@@ -536,11 +538,40 @@ class InventoryLogic {
             return {
                 ...part,
                 currentStock,
-                orderRemaining: currentStock - reserved
+                orderRemaining: currentStock - reserved,
+                count: countMap.get(part.partCode) || null   // 数えた記録（無ければ未確認）
             };
         });
     }
 }
+
+
+// ─────────────────────────────────────────────
+// 部品を数えた記録（partCounts）と、在庫を増減するかどうかの決まり
+//  - 数えた日（その日を含む）までの出荷は、在庫から引かない（数えた時点で箱から出ていて、数に入っていないため）
+//  - 数えた日より前の到着は、在庫に足さない（数えた時点で箱に入っていて、数に入っているため）
+//  - 数えた日と同じ日の到着は、数えたあとに到着処理したものなので足す
+// ─────────────────────────────────────────────
+const PartCount = {
+    /** 数えた日（YYYY-MM-DD、その端末の日付） */
+    dateOf(count) {
+        if (!count?.countedAt) return '';
+        const d = new Date(count.countedAt);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    },
+
+    /** この日付の出荷は、数えた数にもう入っている（在庫から引かない）か */
+    coversShipment(count, shipmentDate) {
+        const d = PartCount.dateOf(count);
+        return !!d && !!shipmentDate && String(shipmentDate).slice(0, 10) <= d;
+    },
+
+    /** この日付の到着は、数えた数にもう入っている（在庫に足さない）か */
+    coversArrival(count, arrivedDate) {
+        const d = PartCount.dateOf(count);
+        return !!d && !!arrivedDate && String(arrivedDate).slice(0, 10) < d;
+    }
+};
 
 // インスタンスをエクスポート
 const inventoryLogic = new InventoryLogic();
