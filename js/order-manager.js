@@ -1,7 +1,7 @@
 /**
  * 受注管理（取引先EDI）
  *
- * 出荷予定（shipmentSchedules）を「発注番号-明細番号」（例: 7489926-001）で管理する。
+ * 出荷予定（shipmentSchedules）を「発注番号-明細番号」（例: 0000000-000）で管理する。
  *  - EDI取込        : EDIのCSV（Shift_JIS）を読み、新規・変更・取消を出荷予定に反映
  *  - Excel台帳取込  : Excel受注台帳（.xlsm）の「受注台帳」シートを初期データとして読み込む
  *  - 出荷の反映     : 出荷履歴の取込で、発注番号が一致する出荷予定の残数を減らす
@@ -65,7 +65,7 @@ class OrderManager {
         return `${o}-${String(parseInt(d, 10) || 0).padStart(3, '0')}`;
     }
 
-    /** 「7489926-1」「7489926-001」などを「7489926-001」に揃える */
+    /** 「1234567-1」「1234567-001」などを「1234567-001」に揃える */
     static normalizeOrderNo(value) {
         const v = String(value ?? '').normalize('NFKC').trim();
         const m = /^(\d+)\s*[-ー－]\s*(\d+)$/.exec(v);

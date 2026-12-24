@@ -2,7 +2,7 @@
 // 方針: 常にサーバーの最新ファイルを使う（ネットワーク優先）。
 //       サーバーに繋がらない時だけ、前回のファイルで画面を表示する。
 //       データ（/api/）はキャッシュしない。
-const CACHE_NAME = 'inventory-management-v21';
+const CACHE_NAME = 'inventory-management-v22';
 const urlsToCache = [
     './',
     './index.html',

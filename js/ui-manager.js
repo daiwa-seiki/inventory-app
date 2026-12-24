@@ -756,13 +756,16 @@ class UIManager {
         if (l.partCode !== partCode) continue;
         const yieldN = PurchaseManager.num(l.yield) || 1;
         const qty = PurchaseManager.num(l.qty);
-        const days = o.arrivedDate && o.orderDate
-          ? Math.round((new Date(o.arrivedDate) - new Date(o.orderDate)) / 86400000) : null;
-        lines.push({ o, l, qty, yieldN, pieces: qty * yieldN, days, price: PurchaseManager.unitPriceJPY(o, l) });
+        // 日数は発注日から最初に届いた日まで（分納でも、届き始めるまでの日数）
+        const arrived = o.firstArrivedDate || o.arrivedDate;
+        const days = arrived && o.orderDate
+          ? Math.round((new Date(arrived) - new Date(o.orderDate)) / 86400000) : null;
+        const remaining = PurchaseManager.remainingOf(o, l);
+        lines.push({ o, l, qty, yieldN, pieces: qty * yieldN, remainingPieces: remaining * yieldN, days, price: PurchaseManager.unitPriceJPY(o, l) });
       }
     }
     lines.sort((a, b) => String(b.o.orderDate || b.o.arrivedDate || '').localeCompare(String(a.o.orderDate || a.o.arrivedDate || '')) || (b.o.createdAt || 0) - (a.o.createdAt || 0));
-    const onOrder = lines.filter(x => x.o.status === '発注済').reduce((a, x) => a + x.pieces, 0);
+    const onOrder = lines.reduce((a, x) => a + x.remainingPieces, 0);
     const judge = InventoryLogic.judge(counts, stock, onOrder, required);
     const leadDays = lines.map(x => x.days).filter(d => d !== null && d >= 0);
     const avgLead = leadDays.length ? Math.round(leadDays.reduce((a, d) => a + d, 0) / leadDays.length) : null;
@@ -836,13 +839,13 @@ class UIManager {
             <thead><tr><th>発注日</th><th>到着日</th><th class="num">日数</th><th class="num">数量</th><th class="num">単価</th><th>発注先</th><th>状態</th></tr></thead>
             <tbody>${lines.map(x => `
               <tr>
-                <td>${esc(x.o.orderDate || '-')}</td>
-                <td>${esc(x.o.arrivedDate || '-')}</td>
+                <td>${esc(x.o.orderDate || '-')}${x.o.poNo ? `<div class="inv-sub">${esc(x.o.poNo)}</div>` : ''}</td>
+                <td>${esc(x.o.firstArrivedDate || x.o.arrivedDate || '-')}</td>
                 <td class="num">${x.days !== null ? `${x.days}日` : '-'}</td>
                 <td class="num">${fmt(x.qty)}${esc(x.l.unit || '')}${x.yieldN !== 1 ? `<div class="inv-sub">部品 ${fmt(x.pieces)}個</div>` : ''}</td>
                 <td class="num">${x.price != null ? '¥' + fmt(Math.round(x.price * 100) / 100) : '-'}</td>
                 <td>${esc(x.o.vendorName || '-')}</td>
-                <td>${esc(x.o.status || '')}</td>
+                <td>${esc(PurchaseManager.progressOf(x.o).partial ? '一部到着' : (x.o.status || ''))}${x.l.closed ? '<div class="inv-sub">打ち切り</div>' : ''}${x.remainingPieces > 0 && PurchaseManager.receivedOf(x.o, x.l) > 0 ? `<div class="inv-sub">残り ${fmt(x.remainingPieces)}</div>` : ''}</td>
               </tr>`).join('')}
             </tbody>
           </table>
@@ -1902,35 +1905,42 @@ class UIManager {
     const orderMethod = item.orderMethod || (supplier?.defaultOrderMethod) || '';
     const today = new Date().toISOString().slice(0, 10);
 
-    let actionSuccess = true;
-
+    // メール・FAX は、先に発注を記録して部品発注番号を付けてから、メール・発注書に番号を載せる
+    let after = null;
     if (orderMethod === 'メール外注') {
-      actionSuccess = await this._openMailOrder(item, supplier, orderQty, today);
+      if (!supplier?.email) {
+        this.showAlert('仕入先のメールアドレスが登録されていません。仕入先マスタを確認してください。', 'error');
+        return;
+      }
+      after = { type: 'mail', item: { ...item, supplier }, supplier, qty: orderQty };
     } else if (orderMethod === '通販') {
-      actionSuccess = this._openWebOrder(item);
+      if (!this._openWebOrder(item)) return;
     } else if (orderMethod === '電話・FAX') {
-      const companyName = await this._getCompanyName();
-      if (companyName === null) return;
-      this._openPrintOrder(item, supplier, orderQty, today, companyName);
+      after = { type: 'print' };
     }
 
-    if (!actionSuccess) return;
-
     // 発注の記録を開く（前回その部品で頼んだ内容があれば、それを引き継ぐ）
-    await this.openPurchaseOrderFromRecommendation({ ...item, supplier }, orderQty);
+    await this.openPurchaseOrderFromRecommendation({ ...item, supplier }, orderQty, { after });
+    if (after) {
+      this.showAlert(after.type === 'mail'
+        ? '発注の内容を確かめて「保存」を押すと、部品発注番号が付いてメールが開きます'
+        : '発注の内容を確かめて「保存」を押すと、部品発注番号の入った発注書が開きます');
+    }
   }
 
-  async _openMailOrder(item, supplier, orderQty, today) {
+  async _openMailOrder(item, supplier, orderQty, today, poNo = '') {
     const to = supplier?.email || '';
     if (!to) {
       this.showAlert('仕入先のメールアドレスが登録されていません。仕入先マスタを確認してください。', 'error');
       return false;
     }
     const subjectTemplate = supplier?.defaultEmailSubject || '【発注依頼】{部品名}';
-    const subject = this._expandTemplate(subjectTemplate, item, orderQty, today);
+    const subject = this._expandTemplate(subjectTemplate, item, orderQty, today, poNo);
     const bodyTemplate = item.orderTemplate ||
-      `{仕入先名} 御中\n\nお世話になっております。\n以下の材料を発注いたします。\n\n部品番号: {部品番号}\n部品名: {部品名}\n材料: {材料名}\n数量: {発注数} {発注単位}\n希望納期: \n\n{材料メモ}\n\nよろしくお願いいたします。`;
-    const body = this._expandTemplate(bodyTemplate, item, orderQty, today);
+      `{仕入先名} 御中\n\nお世話になっております。\n以下の材料を発注いたします。\n\n部品発注番号: {部品発注番号}\n部品番号: {部品番号}\n部品名: {部品名}\n材料: {材料名}\n数量: {発注数} {発注単位}\n希望納期: \n\n{材料メモ}\n\nよろしくお願いいたします。`;
+    let body = this._expandTemplate(bodyTemplate, item, orderQty, today, poNo);
+    // 自分で作った文面に番号の差し込みが無ければ、末尾に足す
+    if (poNo && !body.includes(poNo)) body += `\n\n部品発注番号: ${poNo}（請求書・納品書にご記入ください）`;
     window.location.href = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
     return true;
   }
@@ -1957,58 +1967,9 @@ class UIManager {
     return name;
   }
 
-  _openPrintOrder(item, supplier, orderQty, today, companyName = '') {
-    const esc = (t) => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-    const printWindow = window.open('', '_blank');
-    const supplierName = supplier?.supplierName || item.supplierCode || '未登録';
-    const fax   = supplier?.fax   || '';
-    const phone = supplier?.phone || '';
-    printWindow.document.write(`<!DOCTYPE html>
-<html lang="ja"><head><meta charset="UTF-8"><title>発注書</title>
-<style>
-  body{font-family:'Meiryo',sans-serif;padding:40px;color:#000;}
-  h1{font-size:24px;text-align:center;border-bottom:2px solid #000;padding-bottom:10px;}
-  .meta{display:flex;justify-content:space-between;margin:20px 0;}
-  .meta-block p{margin:4px 0;font-size:14px;}
-  table{width:100%;border-collapse:collapse;margin-top:20px;}
-  th,td{border:1px solid #000;padding:8px 12px;font-size:14px;}
-  th{background:#eee;}
-  @media print{button{display:none;}}
-</style></head><body>
-<h1>発 注 書</h1>
-<div class="meta">
-  <div class="meta-block">
-    <p><strong>${supplierName} 御中</strong></p>
-    ${fax   ? `<p>FAX: ${fax}</p>` : ''}
-    ${phone ? `<p>TEL: ${phone}</p>` : ''}
-  </div>
-  <div class="meta-block" style="text-align:right;">
-    <p>発注日: ${today}</p>
-    <p>${esc(companyName)}</p>
-  </div>
-</div>
-<table>
-  <thead><tr><th>部品番号</th><th>部品名</th><th>数量</th><th>備考</th></tr></thead>
-  <tbody>
-    <tr>
-      <td>${item.partCode || '-'}</td>
-      <td>
-        ${item.partName}
-        ${getMaterialLabel(item) ? `<br><span style="font-size:12px;color:#555;">材料: ${getMaterialLabel(item)}</span>` : ''}
-      </td>
-      <td style="text-align:right;">${orderQty.toLocaleString('ja-JP')} ${item.materialUnit || '個'}</td>
-      <td>${item.materialMemo || ''}</td>
-    </tr>
-  </tbody>
-</table>
-<p style="margin-top:20px;">希望納期: &nbsp;&nbsp;&nbsp;&nbsp;年&nbsp;&nbsp;月&nbsp;&nbsp;日</p>
-<br><button onclick="window.print()" style="padding:8px 20px;font-size:14px;cursor:pointer;">🖨️ 印刷</button>
-</body></html>`);
-    printWindow.document.close();
-  }
-
-  _expandTemplate(template, item, orderQty, today) {
+  _expandTemplate(template, item, orderQty, today, poNo = '') {
     return template
+      .replace(/{部品発注番号}/g, poNo || '')
       .replace(/{部品名}/g,   item.partName || '')
       .replace(/{部品番号}/g,  item.partCode || '')
       .replace(/{発注数}/g,    (orderQty || '').toLocaleString('ja-JP'))

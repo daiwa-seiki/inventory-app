@@ -9,7 +9,11 @@
  *  - 単価は税抜で統一。比べるのは明細の単価（円換算）だけで、送料は参考として持つだけ
  *  - 外貨（中国外注は基本ドル建て）は、支払った円 ÷ 支払った外貨 で為替レートを逆算する
  *  - 到着したら、明細の「対象部品」の在庫に 数量 × 部品換算 を足す（材料そのものの在庫は持たない）
- *  - 分納はほとんど無いので、1つの明細は1回で届く前提
+ *  - 分納：1つの明細に到着を何回でも記録できる（receipts）。残りは発注残に残る
+ *    届かない残りは「打ち切り」で完納にできる（closed。在庫は増やさない）
+ *    明細がすべて「届いた」か「打ち切った」になったら、注文は「到着済」
+ *  - 部品発注番号（poNo）：アプリで記録した発注ごとに P2612-001 の形で付ける（月ごとの通し番号）
+ *    取引先の注文番号と混同しないよう「部品発注番号」と呼ぶ
  *
  * 【保存先】
  *  purchaseItems  : 購入品 { id, kind, name, unit, note, createdAt, createdBy }
@@ -17,7 +21,10 @@
  *                           vendorOrderNo, currency, fxRate, paidForeign, paidJPY, shipping,
  *                           expectedDate, arrivedDate, memo, attachments[], lines[], … }
  *     lines[] : { lineId, itemId, itemName, itemKind, description, url, qty, unit,
- *                 unitPrice(注文の通貨・税抜), partCode, yield, drawingRev, stockAdded }
+ *                 unitPrice(注文の通貨・税抜), partCode, yield, drawingRev, stockAdded,
+ *                 receipts[]: { id, date, qty, by, at, stockAdded }（到着1回ごと）,
+ *                 closed: { date, by, at, reason, qty }（残りの打ち切り）, receivedQty（届いた合計） }
+ *     以前の到着済みの注文（receipts が無い）は、全部届いたものとして扱う
  */
 
 const PURCHASE_KINDS = ['材料', '外注加工品', '市販品'];
@@ -145,18 +152,89 @@ class PurchaseManager {
         return { ...req, log: [...(req.log || []), { at: Date.now(), by: by || '', action, note }] };
     }
 
-    /** 部品ごとの発注残（未到着の明細の 数量 × 部品換算） */
+    // ------------------------------------------------------------
+    // 分納（届いた数・残り・打ち切り）
+    // ------------------------------------------------------------
+
+    /** 明細の届いた数（以前の到着済みの注文は、記録された数か注文数） */
+    static receivedOf(order, line) {
+        if (Array.isArray(line.receipts) && line.receipts.length) {
+            return line.receipts.reduce((a, r) => a + PurchaseManager.num(r.qty), 0);
+        }
+        if (order.status === PURCHASE_STATUS.ARRIVED) {
+            return line.receivedQty !== undefined && line.receivedQty !== '' ? PurchaseManager.num(line.receivedQty) : PurchaseManager.num(line.qty);
+        }
+        return 0;
+    }
+
+    /** 明細の残り（まだ届いていない数。打ち切り・到着済・取消は0） */
+    static remainingOf(order, line) {
+        if (order.status === PURCHASE_STATUS.CANCELED || order.status === PURCHASE_STATUS.ARRIVED) return 0;
+        if (line.closed) return 0;
+        return Math.max(0, PurchaseManager.num(line.qty) - PurchaseManager.receivedOf(order, line));
+    }
+
+    /** 明細がすべて「届いた」か「打ち切った」か（注文の状態に関係なく、明細だけで判断） */
+    static isComplete(order) {
+        const lines = order.lines || [];
+        if (!lines.length) return false;
+        return lines.every(l => l.closed ||
+            (Array.isArray(l.receipts) && l.receipts.length
+                ? l.receipts.reduce((a, r) => a + PurchaseManager.num(r.qty), 0) >= PurchaseManager.num(l.qty)
+                : false));
+    }
+
+    /** 注文の進み具合: 一部届いている・打ち切りがある */
+    static progressOf(order) {
+        const lines = order.lines || [];
+        return {
+            partial: order.status === PURCHASE_STATUS.ORDERED && lines.some(l => (l.receipts || []).length > 0),
+            closed: lines.some(l => l.closed)
+        };
+    }
+
+    /** 部品ごとの発注残（未到着の 残り × 部品換算） */
     static pendingByPart(orders) {
         const map = new Map();
         for (const o of orders) {
             if (o.status !== PURCHASE_STATUS.ORDERED) continue;
             for (const l of o.lines || []) {
                 if (!l.partCode) continue;
-                const q = PurchaseManager.num(l.qty) * (PurchaseManager.num(l.yield) || 1);
-                map.set(l.partCode, (map.get(l.partCode) || 0) + q);
+                const q = PurchaseManager.remainingOf(o, l) * (PurchaseManager.num(l.yield) || 1);
+                if (q > 0) map.set(l.partCode, (map.get(l.partCode) || 0) + q);
             }
         }
         return map;
+    }
+
+    // ------------------------------------------------------------
+    // 部品発注番号
+    // ------------------------------------------------------------
+
+    /** 発注日の月の頭文字（P2612-） */
+    static poPrefix(orderDate) {
+        const d = String(orderDate || PurchaseManager.today());
+        return `P${d.slice(2, 4)}${d.slice(5, 7)}-`;
+    }
+
+    /**
+     * 次の部品発注番号（その月の通し番号）。番号を消した注文があっても同じ番号は使わない
+     * @returns {{poNo: string, counterOp: object}}
+     */
+    async _nextPoNo(orderDate) {
+        const prefix = PurchaseManager.poPrefix(orderDate);
+        const [orders, counter] = await Promise.all([this.getOrders(), this.db.get('appSettings', 'poNoCounter')]);
+        const value = { ...(counter?.value || {}) };
+        let max = PurchaseManager.num(value[prefix]);
+        for (const o of orders) {
+            if (String(o.poNo || '').startsWith(prefix)) max = Math.max(max, PurchaseManager.num(String(o.poNo).slice(prefix.length)));
+        }
+        const n = max + 1;
+        value[prefix] = n;
+        return {
+            poNo: `${prefix}${String(n).padStart(3, '0')}`,
+            counterOp: { op: 'put', store: 'appSettings', data: { key: 'poNoCounter', value } }
+        };
     }
 
     /** 購入先の候補（仕入先マスタ＋過去の注文） */
@@ -181,6 +259,9 @@ class PurchaseManager {
     async saveOrder(order, items, userName = '') {
         const now = Date.now();
         const ops = [];
+        // 画面から来た明細には到着・打ち切りの記録が無いので、保存済みの注文から引き継ぐ
+        const prev = order.id ? await this.db.get('purchaseOrders', order.id) : null;
+        const prevLine = new Map((prev?.lines || []).map(l => [l.lineId, l]));
         const byName = new Map(items.map(i => [PurchaseManager.nameKey(i.name), i]));
         const lines = [];
         for (const l of order.lines || []) {
@@ -215,7 +296,8 @@ class PurchaseManager {
                 partCode: String(l.partCode || '').trim(),
                 yield: PurchaseManager.num(l.yield) || 1,
                 drawingRev: l.drawingRev || '',
-                stockAdded: !!l.stockAdded
+                stockAdded: !!l.stockAdded,
+                ...PurchaseManager._arrivalFields(l, prevLine.get(l.lineId))
             });
         }
         const data = {
@@ -229,6 +311,16 @@ class PurchaseManager {
             updatedAt: now,
             updatedBy: userName
         };
+        // 到着・打ち切りの記録がある注文は、明細から状態を決め直す（数量を直したときなど）
+        if (data.status !== PURCHASE_STATUS.CANCELED && lines.some(l => (l.receipts || []).length || l.closed)) {
+            data.status = PurchaseManager.isComplete(data) ? PURCHASE_STATUS.ARRIVED : PURCHASE_STATUS.ORDERED;
+        }
+        // 部品発注番号（アプリで記録した発注だけ。MJSから取り込んだ過去の発注には付けない）
+        if (!data.poNo && data.source !== 'MJS') {
+            const { poNo, counterOp } = await this._nextPoNo(data.orderDate);
+            data.poNo = poNo;
+            ops.push(counterOp);
+        }
         // 為替レートは、逆算できるときは逆算した値を残す（一覧で毎回計算しなくて済むように）
         if (data.currency !== 'JPY') data.fxRate = PurchaseManager.rateOf(data) || '';
         else data.fxRate = 1;
@@ -247,8 +339,21 @@ class PurchaseManager {
         return data;
     }
 
+    /** 明細の到着・打ち切りの記録（画面の値 → 保存済みの値 の順で探す） */
+    static _arrivalFields(l, prev) {
+        const src = (Array.isArray(l.receipts) || l.closed) ? l : (prev || {});
+        const out = {};
+        if (Array.isArray(src.receipts) && src.receipts.length) out.receipts = src.receipts;
+        if (src.closed) out.closed = src.closed;
+        if (src.receivedQty !== undefined) out.receivedQty = src.receivedQty;
+        if (prev?.stockAdded && !l.stockAdded) out.stockAdded = true;
+        return out;
+    }
+
     /**
-     * 到着にする：明細の対象部品の在庫に 数量 × 部品換算 を足す
+     * 到着を記録する（分納なら何回でも）：届いた数だけ、対象部品の在庫に 数 × 部品換算 を足す
+     *  - 残りは発注残に残る。明細がすべて届いたか打ち切ったら、注文は「到着済」
+     *  - 数えた日より前の到着は、数えた数にもう入っているので在庫に足さない
      * @param {string} orderId
      * @param {string} arrivedDate - YYYY-MM-DD
      * @param {object} qtyByLine - { lineId: 実際に届いた数 }（省略時は注文数）
@@ -257,6 +362,9 @@ class PurchaseManager {
     async markArrived(orderId, arrivedDate, qtyByLine = {}, userName = '') {
         const order = await this.db.get('purchaseOrders', orderId);
         if (!order) throw new Error('注文が見つかりません');
+        if ((order.status || PURCHASE_STATUS.ORDERED) !== PURCHASE_STATUS.ORDERED) {
+            throw new Error(`この注文は「${order.status}」です`);
+        }
         const [parts, inventory, counts] = await Promise.all([
             this.db.getAll('parts'), this.db.getAll('inventory'), this.db.getAll('partCounts')
         ]);
@@ -269,49 +377,103 @@ class PurchaseManager {
         const skipped = [];
         const covered = [];   // 数えた日より前の到着のため、在庫を足さなかった部品
         const now = Date.now();
+        let any = false;
         const lines = (order.lines || []).map(l => {
             const line = { ...l };
-            const got = qtyByLine[l.lineId] !== undefined ? PurchaseManager.num(qtyByLine[l.lineId]) : PurchaseManager.num(l.qty);
-            line.receivedQty = got;
-            if (line.stockAdded) return line;
+            const remaining = PurchaseManager.remainingOf(order, l);
+            const got = qtyByLine[l.lineId] !== undefined ? PurchaseManager.num(qtyByLine[l.lineId]) : remaining;
+            if (!(got > 0) || line.closed) return line;
+            any = true;
+            const receipt = { id: PurchaseManager.newId('R'), date: arrivedDate, qty: got, by: userName || '', at: now, stockAdded: false };
+            line.receipts = [...(line.receipts || []), receipt];
+            line.receivedQty = line.receipts.reduce((a, r) => a + PurchaseManager.num(r.qty), 0);
             if (!line.partCode || !partSet.has(line.partCode)) {
-                if (got > 0) skipped.push(line.itemName || line.description || '(名前なし)');
+                skipped.push(line.itemName || line.description || '(名前なし)');
                 return line;
             }
             const amount = got * (PurchaseManager.num(line.yield) || 1);
             // 数えた日より前の到着は、数えた数にもう入っているので足さない
-            if (amount > 0 && PartCount.coversArrival(countMap.get(line.partCode), arrivedDate)) {
+            if (PartCount.coversArrival(countMap.get(line.partCode), arrivedDate)) {
                 covered.push(line.partCode);
-                line.stockAdded = true;
+                receipt.stockAdded = true;
+                receipt.countCovered = true;
                 return line;
             }
-            if (amount > 0) {
-                const prev = stock.get(line.partCode) || 0;
-                const next = prev + amount;
-                stock.set(line.partCode, next);
-                // 在庫データのほかの項目は消さない
-                ops.push({ op: 'put', store: 'inventory', data: { ...(invMap.get(line.partCode) || {}), partCode: line.partCode, currentStock: next, updatedAt: now } });
-                const h = new StockHistory(line.partCode, '入荷', amount, prev, next,
-                    `発注の到着: ${order.vendorName || ''} ${line.itemName || ''}`.trim(), '').toObject();
-                if (userName) h.createdBy = userName;   // 無ければサインイン中の人（StockHistory の既定）
-                ops.push({ op: 'add', store: 'stockHistory', data: h });
-                added.push({ partCode: line.partCode, amount });
-            }
+            const prev = stock.get(line.partCode) || 0;
+            const next = prev + amount;
+            stock.set(line.partCode, next);
+            // 在庫データのほかの項目は消さない
+            ops.push({ op: 'put', store: 'inventory', data: { ...(invMap.get(line.partCode) || {}), partCode: line.partCode, currentStock: next, updatedAt: now } });
+            const h = new StockHistory(line.partCode, '入荷', amount, prev, next,
+                `発注の到着: ${[order.poNo, order.vendorName, line.itemName].filter(Boolean).join(' ')}`.trim(), '').toObject();
+            if (userName) h.createdBy = userName;   // 無ければサインイン中の人（StockHistory の既定）
+            ops.push({ op: 'add', store: 'stockHistory', data: h });
+            added.push({ partCode: line.partCode, amount });
+            receipt.stockAdded = true;
             line.stockAdded = true;
             return line;
         });
-        ops.push({
-            op: 'put', store: 'purchaseOrders',
-            data: { ...order, lines, status: PURCHASE_STATUS.ARRIVED, arrivedDate, updatedAt: now, updatedBy: userName }
-        });
-        ops.push(...await this._requestOpsForOrder(orderId, REQUEST_STATUS.ARRIVED, '到着', userName));
+        if (!any) throw new Error('届いた数を入れてください');
+        const next = { ...order, lines, updatedAt: now, updatedBy: userName };
+        // 届き始めた日（日付を前にさかのぼって入れた場合も、いちばん早い日）
+        if (!next.firstArrivedDate || String(arrivedDate) < String(next.firstArrivedDate)) next.firstArrivedDate = arrivedDate;
+        const complete = PurchaseManager.isComplete(next);
+        if (complete) {
+            next.status = PURCHASE_STATUS.ARRIVED;
+            next.arrivedDate = arrivedDate;
+        }
+        ops.push({ op: 'put', store: 'purchaseOrders', data: next });
+        if (complete) ops.push(...await this._requestOpsForOrder(orderId, REQUEST_STATUS.ARRIVED, '到着', userName));
+        else ops.push(...await this._requestLogOps(orderId, '一部到着', userName, arrivedDate));
         await this.db.batch(ops);
-        return { added, skipped, covered };
+        return { added, skipped, covered, complete };
+    }
+
+    /**
+     * 届かない残りを打ち切って完納にする（在庫は増やさない。1個も届いていない明細でも使える）
+     * @param {string} orderId
+     * @param {Array<string>} lineIds - 打ち切る明細
+     * @param {string} date - 打ち切った日
+     * @param {string} reason - 理由（必須）
+     */
+    async closeRemaining(orderId, lineIds, date, reason, userName = '') {
+        const order = await this.db.get('purchaseOrders', orderId);
+        if (!order) throw new Error('注文が見つかりません');
+        if ((order.status || PURCHASE_STATUS.ORDERED) !== PURCHASE_STATUS.ORDERED) throw new Error(`この注文は「${order.status}」です`);
+        reason = String(reason || '').trim();
+        if (!reason) throw new Error('打ち切る理由を入れてください');
+        const now = Date.now();
+        let n = 0;
+        const lines = (order.lines || []).map(l => {
+            if (!lineIds.includes(l.lineId) || l.closed) return l;
+            const remaining = PurchaseManager.remainingOf(order, l);
+            if (!(remaining > 0)) return l;
+            n++;
+            return { ...l, closed: { date, by: userName || '', at: now, reason, qty: remaining } };
+        });
+        if (!n) throw new Error('打ち切る明細がありません');
+        const next = { ...order, lines, updatedAt: now, updatedBy: userName };
+        const complete = PurchaseManager.isComplete(next);
+        const ops = [];
+        if (complete) {
+            next.status = PURCHASE_STATUS.ARRIVED;
+            // 到着日は最後に届いた日（1個も届いていなければ空。日数の計算に入れない）
+            next.arrivedDate = lines.flatMap(l => (l.receipts || []).map(r => r.date)).filter(Boolean).sort().pop() || '';
+            ops.push(...await this._requestOpsForOrder(orderId, REQUEST_STATUS.ARRIVED, '残りの打ち切り（完納）', userName));
+        } else {
+            ops.push(...await this._requestLogOps(orderId, '一部の打ち切り', userName, reason));
+        }
+        ops.unshift({ op: 'put', store: 'purchaseOrders', data: next });
+        await this.db.batch(ops);
+        return { lines: n, complete };
     }
 
     async setStatus(orderId, status, userName = '') {
         const order = await this.db.get('purchaseOrders', orderId);
         if (!order) throw new Error('注文が見つかりません');
+        if (status === PURCHASE_STATUS.CANCELED && (order.lines || []).some(l => (l.receipts || []).length)) {
+            throw new Error('一部が届いている注文は取消にできません。届かない残りは「打ち切り」にしてください');
+        }
         const ops = [{ op: 'put', store: 'purchaseOrders', data: { ...order, status, updatedAt: Date.now(), updatedBy: userName } }];
         // 注文を取り消したら、その注文の発注依頼は「承認」（発注待ち）に戻す
         if (status === PURCHASE_STATUS.CANCELED) ops.push(...await this._requestOpsForOrder(orderId, REQUEST_STATUS.APPROVED, '注文の取消で発注待ちに戻す', userName));
@@ -458,6 +620,14 @@ class PurchaseManager {
                 op: 'put', store: 'purchaseRequests', data: PurchaseManager.withLog(
                     { ...r, status, ...(status === REQUEST_STATUS.APPROVED ? { orderId: '' } : {}), updatedAt: now }, action, userName)
             }));
+    }
+
+    /** その注文の発注依頼に、状態は変えずに記録だけ足す（一部到着など） */
+    async _requestLogOps(orderId, action, userName, note = '') {
+        const reqs = await this.db.getAll('purchaseRequests');
+        const now = Date.now();
+        return reqs.filter(r => r.orderId === orderId && r.status === REQUEST_STATUS.ORDERED)
+            .map(r => ({ op: 'put', store: 'purchaseRequests', data: PurchaseManager.withLog({ ...r, updatedAt: now }, action, userName, note) }));
     }
 
     /**

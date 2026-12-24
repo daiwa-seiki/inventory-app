@@ -25,6 +25,21 @@
     const c = s === PURCHASE_STATUS.ARRIVED ? 'var(--success)' : s === PURCHASE_STATUS.CANCELED ? 'var(--text-muted)' : 'var(--accent)';
     return `<span class="po-badge" style="border-color:${c};color:${c};">${esc(s || PURCHASE_STATUS.ORDERED)}</span>`;
   };
+  // 注文の状態（発注済でも一部届いていれば「一部到着」、打ち切りがあれば印を付ける）
+  const orderBadge = (o) => {
+    const p = PurchaseManager.progressOf(o);
+    return statusBadge(p.partial ? '一部到着' : o.status) +
+      (p.closed ? ' <span class="po-badge po-badge-closed" title="届かない残りを打ち切った明細があります">打ち切り</span>' : '');
+  };
+  const poNoHtml = (o) => o.poNo ? `<div class="po-pono" title="部品発注番号">${esc(o.poNo)}</div>` : '';
+  // 明細ごとの「届いた／注文」と打ち切り
+  const lineProgress = (o, l) => {
+    const got = PurchaseManager.receivedOf(o, l);
+    const parts = [];
+    if (got > 0 && got !== num(l.qty)) parts.push(`到着 ${got.toLocaleString('ja-JP')}/${num(l.qty).toLocaleString('ja-JP')}`);
+    if (l.closed) parts.push(`打ち切り ${num(l.closed.qty).toLocaleString('ja-JP')}`);
+    return parts.length ? ` <span class="po-muted">（${parts.join('・')}）</span>` : '';
+  };
   // URL をワンクリックで開くリンク（http/https のときだけ）
   const isUrl = (u) => /^https?:\/\//i.test(String(u || '').trim());
   const urlLink = (u, label = '🔗 開く') => isUrl(u)
@@ -35,7 +50,7 @@
   const linesSummary = (o) => {
     const ls = o.lines || [];
     if (!ls.length) return '-';
-    const first = `${esc(ls[0].itemName || ls[0].description || '-')} × ${num(ls[0].qty).toLocaleString('ja-JP')}${esc(ls[0].unit || '')}`;
+    const first = `${esc(ls[0].itemName || ls[0].description || '-')} × ${num(ls[0].qty).toLocaleString('ja-JP')}${esc(ls[0].unit || '')}${lineProgress(o, ls[0])}`;
     return ls.length > 1 ? `${first} <span class="po-muted">ほか${ls.length - 1}件</span>` : first;
   };
   const attachLinks = (atts) => (atts || []).length
@@ -73,17 +88,18 @@
       container.innerHTML = `
         <div class="po-toolbar">
           <button class="btn btn-primary" onclick="uiManager.openPurchaseOrderModal()">＋ 新しい発注を記録</button>
-          <span class="po-muted">届いたら「到着」を押すと、対象部品の在庫に足されます</span>
+          <span class="po-muted">届いたら「到着」で届いた数を入れると、対象部品の在庫に足されます（分納は何回でも）。届かない残りは「打ち切り」で完納にできます</span>
         </div>
         <div class="table-container">
           <table class="data-table po-table">
             <thead><tr>
-              <th>発注日</th><th>購入先</th><th>品目</th><th>発注者</th><th>納期予定</th><th>添付</th><th>操作</th>
+              <th>発注日</th><th>状態</th><th>購入先</th><th>品目</th><th>発注者</th><th>納期予定</th><th>添付</th><th>操作</th>
             </tr></thead>
             <tbody>
               ${orders.map(o => `
                 <tr>
-                  <td>${esc(o.orderDate || '-')}</td>
+                  <td>${esc(o.orderDate || '-')}${poNoHtml(o)}</td>
+                  <td>${orderBadge(o)}</td>
                   <td>${esc(o.vendorName || '-')}${o.method ? `<div class="po-muted">${esc(o.method)}</div>` : ''}</td>
                   <td>${linesSummary(o)}${lineUrls(o) ? `<div>${lineUrls(o)}</div>` : ''}</td>
                   <td>${esc(o.orderedBy || '-')}</td>
@@ -91,11 +107,13 @@
                   <td>${attachLinks(o.attachments) || '-'}</td>
                   <td class="po-ops">
                     <button class="btn btn-sm btn-primary" onclick="uiManager.openArriveModal('${esc(o.id)}')">✓ 到着</button>
+                    <button class="btn btn-sm btn-secondary" onclick="uiManager.openCloseRemainingModal('${esc(o.id)}')" title="届かない残りを打ち切って完納にします">✂ 打ち切り</button>
+                    <button class="btn btn-sm btn-secondary" onclick="uiManager.printPurchaseOrder('${esc(o.id)}')">🖨 発注書</button>
                     <button class="btn btn-sm btn-secondary" onclick="uiManager.openPurchaseOrderModal(null, '${esc(o.id)}')">編集</button>
-                    <button class="btn btn-sm btn-danger" onclick="uiManager.cancelPurchaseOrder('${esc(o.id)}')">取消</button>
+                    ${PurchaseManager.progressOf(o).partial ? '' : `<button class="btn btn-sm btn-danger" onclick="uiManager.cancelPurchaseOrder('${esc(o.id)}')">取消</button>`}
                   </td>
                 </tr>`).join('')}
-              ${orders.length === 0 ? '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);">発注残はありません</td></tr>' : ''}
+              ${orders.length === 0 ? '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">発注残はありません</td></tr>' : ''}
             </tbody>
           </table>
         </div>`;
@@ -109,13 +127,13 @@
       const container = document.getElementById('order-subtab-content');
       // 全角/半角・大文字/小文字・カタカナ/ひらがな・記号の違いを無視
       const orders = (await this._pm().getOrders())
-        .filter(o => !keyword || FuzzyMatch.has([o.vendorName, o.vendorOrderNo, o.memo, o.orderedBy,
+        .filter(o => !keyword || FuzzyMatch.has([o.poNo, o.vendorName, o.vendorOrderNo, o.memo, o.orderedBy,
           ...(o.lines || []).flatMap(l => [l.itemName, l.description, l.partCode])].join(' '), keyword))
         .sort((a, b) => String(b.orderDate || b.arrivedDate || '').localeCompare(String(a.orderDate || a.arrivedDate || '')) || (b.createdAt || 0) - (a.createdAt || 0));
       container.innerHTML = `
         <div class="po-toolbar">
           <input type="search" id="po-history-search" class="form-input" style="max-width:320px;"
-            placeholder="購入先・品目・部品番号・注文番号で検索" value="${esc(keyword)}" />
+            placeholder="購入先・品目・部品番号・発注番号で検索" value="${esc(keyword)}" />
           <button class="btn btn-primary" onclick="uiManager.openPurchaseOrderModal()">＋ 新しい発注を記録</button>
           <input type="file" id="po-mjs-input" accept=".csv" style="display:none;" />
           <button class="btn btn-secondary" onclick="document.getElementById('po-mjs-input').click()" title="MJSの仕入明細（CSV）から、過去の発注（到着済み）を取り込みます。在庫は増やしません">📥 MJS仕入明細の取込</button>
@@ -130,11 +148,11 @@
                 const rate = PurchaseManager.rateOf(o);
                 const total = PurchaseManager.goodsTotal(o);
                 const jpy = total > 0 && rate > 0 ? total * rate : null;
-                const d = days(o.orderDate, o.arrivedDate);
+                const d = days(o.orderDate, o.firstArrivedDate || o.arrivedDate);
                 return `
                 <tr>
-                  <td>${esc(o.orderDate || '-')}</td>
-                  <td>${statusBadge(o.status)}</td>
+                  <td>${esc(o.orderDate || '-')}${poNoHtml(o)}</td>
+                  <td>${orderBadge(o)}</td>
                   <td>${esc(o.vendorName || '-')}${o.vendorOrderNo ? `<div class="po-muted">No. ${esc(o.vendorOrderNo)}</div>` : ''}</td>
                   <td>${linesSummary(o)}${lineUrls(o) ? `<div>${lineUrls(o)}</div>` : ''}</td>
                   <td>${jpy != null ? yen(jpy) : '-'}${o.currency && o.currency !== 'JPY' && total > 0 ? `<div class="po-muted">${money(total, o.currency)}</div>` : ''}</td>
@@ -143,6 +161,7 @@
                   <td class="po-ops">
                     <button class="btn btn-sm btn-accent" onclick="uiManager.reorderFrom('${esc(o.id)}')">この内容で発注</button>
                     <button class="btn btn-sm btn-secondary" onclick="uiManager.openPurchaseOrderModal(null, '${esc(o.id)}')">開く</button>
+                    ${o.poNo ? `<button class="btn btn-sm btn-secondary" onclick="uiManager.printPurchaseOrder('${esc(o.id)}')">🖨 発注書</button>` : ''}
                   </td>
                 </tr>`; }).join('')}
               ${orders.length === 0 ? `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">${keyword ? '見つかりません' : '発注履歴はありません'}</td></tr>` : ''}
@@ -293,7 +312,12 @@
 
     async cancelPurchaseOrder(orderId) {
       if (!confirm('この注文を「取消」にしますか？（記録は残ります）')) return;
-      await this._pm().setStatus(orderId, PURCHASE_STATUS.CANCELED, this._userName());
+      try {
+        await this._pm().setStatus(orderId, PURCHASE_STATUS.CANCELED, this._userName());
+      } catch (err) {
+        this.showAlert(esc(err.message), 'error');
+        return;
+      }
       this.showAlert('取消にしました');
       await this.loadOrder();
     },
@@ -304,35 +328,54 @@
     async openArriveModal(orderId) {
       const o = await this.db.get('purchaseOrders', orderId);
       if (!o) return;
+      if ((o.status || PURCHASE_STATUS.ORDERED) !== PURCHASE_STATUS.ORDERED) { this.showAlert(`この注文は「${esc(o.status)}」です`, 'error'); return; }
+      const fmt = (v) => num(v).toLocaleString('ja-JP');
       const overlay = this._poOverlay('po-arrive-modal', `
-        <div class="modal" style="max-width:620px;">
+        <div class="modal" style="max-width:780px;">
           <div class="modal-header">
             <h2 class="modal-title">✓ 到着を記録</h2>
             <button class="modal-close" data-close>&times;</button>
           </div>
-          <div class="po-muted" style="margin-bottom:var(--spacing-sm);">${esc(o.vendorName || '')}（${esc(o.orderDate || '')} 発注）</div>
+          <div class="po-muted" style="margin-bottom:var(--spacing-sm);">${o.poNo ? `${esc(o.poNo)}　` : ''}${esc(o.vendorName || '')}（${esc(o.orderDate || '')} 発注）</div>
           <div class="form-group">
             <label class="form-label">到着日</label>
             <input type="date" id="po-arrive-date" class="form-input" style="width:auto;" value="${PurchaseManager.today()}" />
           </div>
           <table class="data-table po-table">
-            <thead><tr><th>品目</th><th>届いた数</th><th>在庫に足す部品</th></tr></thead>
+            <thead><tr><th>品目</th><th class="num">注文</th><th class="num">これまで</th><th class="num">残り</th><th>今回届いた数</th><th>在庫に足す部品</th></tr></thead>
             <tbody>
-              ${(o.lines || []).map(l => `
-                <tr>
-                  <td>${esc(l.itemName || l.description || '-')}</td>
-                  <td><input type="number" class="form-input po-arrive-qty" data-line="${esc(l.lineId)}" value="${num(l.qty)}" min="0" style="width:90px;" /> ${esc(l.unit || '')}</td>
-                  <td>${l.stockAdded ? '<span class="po-muted">足し済み</span>'
-                    : l.partCode ? `${esc(l.partCode)} に <b>数 × ${num(l.yield) || 1}</b> 個`
+              ${(o.lines || []).map(l => {
+                const got = PurchaseManager.receivedOf(o, l);
+                const rem = PurchaseManager.remainingOf(o, l);
+                const done = rem <= 0;
+                return `
+                <tr${done ? ' class="po-line-done"' : ''}>
+                  <td>${esc(l.itemName || l.description || '-')}${(l.receipts || []).length ? `<div class="po-muted">${l.receipts.map(r => `${esc(r.date)} ${fmt(r.qty)}`).join('、')}</div>` : ''}</td>
+                  <td class="num">${fmt(l.qty)} ${esc(l.unit || '')}</td>
+                  <td class="num">${got ? fmt(got) : '-'}</td>
+                  <td class="num">${l.closed ? '打ち切り' : fmt(rem)}</td>
+                  <td>${done ? '<span class="po-muted">済み</span>'
+                    : `<input type="number" class="form-input po-arrive-qty" data-line="${esc(l.lineId)}" data-rem="${rem}" value="${rem}" min="0" step="any" style="width:90px;" /> ${esc(l.unit || '')}`}</td>
+                  <td>${l.partCode ? `${esc(l.partCode)} に <b>数 × ${num(l.yield) || 1}</b> 個`
                     : '<span class="po-muted">部品の指定なし（在庫は変えません）</span>'}</td>
-                </tr>`).join('')}
+                </tr>`; }).join('')}
             </tbody>
           </table>
+          <div class="po-muted" id="po-arrive-note" style="margin-top:6px;">一部だけ届いたときは、届いた数を入れてください。残りは発注残に残ります。今回届かなかった品目は 0 にします。</div>
           <div style="margin-top:var(--spacing-md);display:flex;gap:8px;justify-content:flex-end;">
             <button class="btn btn-secondary" data-close>やめる</button>
-            <button class="btn btn-primary" id="po-arrive-save">到着にする</button>
+            <button class="btn btn-primary" id="po-arrive-save">到着を記録</button>
           </div>
         </div>`);
+      const note = overlay.querySelector('#po-arrive-note');
+      const check = () => {
+        const over = [...overlay.querySelectorAll('.po-arrive-qty')].filter(i => num(i.value) > num(i.dataset.rem));
+        note.classList.toggle('text-danger', over.length > 0);
+        note.textContent = over.length
+          ? '⚠ 残りより多い数が入っています（多く届いた場合はそのまま記録できます）'
+          : '一部だけ届いたときは、届いた数を入れてください。残りは発注残に残ります。今回届かなかった品目は 0 にします。';
+      };
+      overlay.querySelectorAll('.po-arrive-qty').forEach(i => i.addEventListener('input', check));
       overlay.querySelector('#po-arrive-save').addEventListener('click', async (e) => {
         e.target.disabled = true;
         const qty = {};
@@ -340,7 +383,8 @@
         try {
           const r = await this._pm().markArrived(orderId, overlay.querySelector('#po-arrive-date').value || PurchaseManager.today(), qty, this._userName());
           overlay.remove();
-          const msg = r.added.length ? `到着にしました。在庫に足した部品: ${r.added.map(a => `${esc(a.partCode)} +${a.amount}`).join('、')}` : '到着にしました';
+          const head = r.complete ? 'すべて届いたので「到着済」にしました。' : '到着を記録しました（残りは発注残に残ります）。';
+          const msg = head + (r.added.length ? `<br>在庫に足した部品: ${r.added.map(a => `${esc(a.partCode)} +${a.amount}`).join('、')}` : '');
           this.showAlert(msg + (r.skipped.length ? `<br>部品マスタに無いため在庫は変えていません: ${r.skipped.map(esc).join('、')}` : '') +
             (r.covered?.length ? `<br>数えた日より前の到着のため在庫は増やしていません: ${r.covered.map(esc).join('、')}` : ''));
           await this.loadOrder();
@@ -353,6 +397,127 @@
     },
 
     // ─────────────────────────────────────────────
+    // 残りの打ち切り（届かないまま完納にする）
+    // ─────────────────────────────────────────────
+    async openCloseRemainingModal(orderId) {
+      const o = await this.db.get('purchaseOrders', orderId);
+      if (!o) return;
+      if ((o.status || PURCHASE_STATUS.ORDERED) !== PURCHASE_STATUS.ORDERED) { this.showAlert(`この注文は「${esc(o.status)}」です`, 'error'); return; }
+      const fmt = (v) => num(v).toLocaleString('ja-JP');
+      const open = (o.lines || []).filter(l => PurchaseManager.remainingOf(o, l) > 0);
+      if (!open.length) { this.showAlert('打ち切る残りはありません'); return; }
+      const overlay = this._poOverlay('po-close-modal', `
+        <div class="modal" style="max-width:680px;">
+          <div class="modal-header">
+            <h2 class="modal-title">✂ 残りを打ち切る</h2>
+            <button class="modal-close" data-close>&times;</button>
+          </div>
+          <div class="po-muted" style="margin-bottom:var(--spacing-sm);">${o.poNo ? `${esc(o.poNo)}　` : ''}${esc(o.vendorName || '')}（${esc(o.orderDate || '')} 発注）</div>
+          <div class="po-note">届かない残りを打ち切って完納にします。在庫は増えません。打ち切った分は発注残から消えます。</div>
+          <table class="data-table po-table">
+            <thead><tr><th></th><th>品目</th><th class="num">注文</th><th class="num">届いた</th><th class="num">打ち切る数</th></tr></thead>
+            <tbody>${open.map(l => `
+              <tr>
+                <td><input type="checkbox" class="po-close-line" data-line="${esc(l.lineId)}" checked /></td>
+                <td>${esc(l.itemName || l.description || '-')}</td>
+                <td class="num">${fmt(l.qty)} ${esc(l.unit || '')}</td>
+                <td class="num">${fmt(PurchaseManager.receivedOf(o, l))}</td>
+                <td class="num"><b>${fmt(PurchaseManager.remainingOf(o, l))}</b></td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+          <div class="po-grid" style="margin-top:var(--spacing-md);">
+            <label>打ち切った日<input type="date" id="po-close-date" class="form-input" value="${PurchaseManager.today()}" /></label>
+            <label class="po-span3">理由（必須）<input type="text" id="po-close-reason" class="form-input" placeholder="例: 相手先の在庫切れで残りは入らない／数が足りたので不要" /></label>
+          </div>
+          <div style="margin-top:var(--spacing-md);display:flex;gap:8px;justify-content:flex-end;">
+            <button class="btn btn-secondary" data-close>やめる</button>
+            <button class="btn btn-danger" id="po-close-save">打ち切る</button>
+          </div>
+        </div>`);
+      overlay.querySelector('#po-close-save').addEventListener('click', async (e) => {
+        const ids = [...overlay.querySelectorAll('.po-close-line:checked')].map(c => c.dataset.line);
+        const reason = overlay.querySelector('#po-close-reason').value.trim();
+        if (!ids.length) { this.showAlert('打ち切る品目を選んでください', 'error'); return; }
+        if (!reason) { this.showAlert('理由を入れてください', 'error'); overlay.querySelector('#po-close-reason').focus(); return; }
+        e.target.disabled = true;
+        try {
+          const r = await this._pm().closeRemaining(orderId, ids, overlay.querySelector('#po-close-date').value || PurchaseManager.today(), reason, this._userName());
+          overlay.remove();
+          this.showAlert(r.complete ? '残りを打ち切り、「到着済」（完納）にしました' : '選んだ品目の残りを打ち切りました');
+          await this.loadOrder();
+        } catch (err) {
+          console.error(err);
+          e.target.disabled = false;
+          this.showAlert('打ち切りに失敗しました: ' + esc(err.message), 'error');
+        }
+      });
+    },
+
+    // ─────────────────────────────────────────────
+    // 発注書（保存した注文から。部品発注番号を載せる）
+    // ─────────────────────────────────────────────
+    async printPurchaseOrder(orderId, win = null) {
+      const o = await this.db.get('purchaseOrders', orderId);
+      if (!o) { win?.close(); return; }
+      const companyName = await this._getCompanyName();
+      if (companyName === null) { win?.close(); return; }
+      const suppliers = await this.db.getAll('suppliers');
+      const sup = suppliers.find(s => (o.vendorCode && s.supplierCode === o.vendorCode) || s.supplierName === o.vendorName);
+      const w = win || window.open('', '_blank');
+      if (!w) {
+        this.showAlert('発注書の窓を開けませんでした（ポップアップがブロックされています）。発注残の「🖨 発注書」から開いてください。', 'error');
+        return;
+      }
+      const fmt = (v) => num(v).toLocaleString('ja-JP');
+      w.document.write(`<!DOCTYPE html>
+<html lang="ja"><head><meta charset="UTF-8"><title>発注書 ${esc(o.poNo || '')}</title>
+<style>
+  body{font-family:'Meiryo',sans-serif;padding:40px;color:#000;}
+  h1{font-size:24px;text-align:center;border-bottom:2px solid #000;padding-bottom:10px;}
+  .meta{display:flex;justify-content:space-between;margin:20px 0;}
+  .meta p{margin:4px 0;font-size:14px;}
+  .pono{font-size:16px;font-weight:bold;}
+  table{width:100%;border-collapse:collapse;margin-top:20px;}
+  th,td{border:1px solid #000;padding:8px 12px;font-size:14px;}
+  th{background:#eee;}
+  td.n{text-align:right;white-space:nowrap;}
+  @media print{button{display:none;}}
+</style></head><body>
+<h1>発 注 書</h1>
+<div class="meta">
+  <div>
+    <p><strong>${esc(o.vendorName || '')} 御中</strong></p>
+    ${sup?.fax ? `<p>FAX: ${esc(sup.fax)}</p>` : ''}
+    ${sup?.phone ? `<p>TEL: ${esc(sup.phone)}</p>` : ''}
+  </div>
+  <div style="text-align:right;">
+    <p class="pono">部品発注番号: ${esc(o.poNo || '-')}</p>
+    <p>発注日: ${esc(o.orderDate || '')}</p>
+    <p>${esc(companyName)}</p>
+    ${o.orderedBy ? `<p>担当: ${esc(o.orderedBy)}</p>` : ''}
+  </div>
+</div>
+<p style="font-size:13px;">請求書・納品書には、上の部品発注番号をご記入ください。</p>
+<table>
+  <thead><tr><th style="width:40px;">No.</th><th>品名・規格</th><th style="width:130px;">数量</th><th style="width:160px;">当社部品番号</th></tr></thead>
+  <tbody>
+    ${(o.lines || []).map((l, i) => `<tr>
+      <td class="n">${i + 1}</td>
+      <td>${esc(l.description || l.itemName || '')}${l.description && l.itemName && l.description !== l.itemName ? `<br><span style="font-size:12px;color:#555;">${esc(l.itemName)}</span>` : ''}${l.drawingRev ? `<br><span style="font-size:12px;color:#555;">図面 ${esc(l.drawingRev)}</span>` : ''}</td>
+      <td class="n">${fmt(l.qty)} ${esc(l.unit || '')}</td>
+      <td>${l.partCode ? esc(l.partCode) : ''}</td>
+    </tr>`).join('')}
+  </tbody>
+</table>
+<p style="margin-top:20px;">希望納期: ${o.expectedDate ? esc(o.expectedDate) : '&nbsp;&nbsp;&nbsp;&nbsp;年&nbsp;&nbsp;月&nbsp;&nbsp;日'}</p>
+${o.memo ? `<p>備考: ${esc(o.memo).replace(/\n/g, '<br>')}</p>` : ''}
+<br><button onclick="window.print()" style="padding:8px 20px;font-size:14px;cursor:pointer;">🖨️ 印刷</button>
+</body></html>`);
+      w.document.close();
+    },
+
+    // ─────────────────────────────────────────────
     // 注文の入力（新規・編集・前回と同じで発注）
     // ─────────────────────────────────────────────
 
@@ -360,7 +525,7 @@
      * @param {object|null} draft - 初期値（「この内容で発注」や発注推奨から）
      * @param {string|null} editId - 既存の注文を開くとき
      */
-    async openPurchaseOrderModal(draft = null, editId = null) {
+    async openPurchaseOrderModal(draft = null, editId = null, opts = {}) {
       const [items, orders, suppliers, parts] = await Promise.all([
         this._pm().getItems(), this._pm().getOrders(), this.db.getAll('suppliers'), this.db.getAll('parts')
       ]);
@@ -389,7 +554,8 @@
             <h2 class="modal-title">📦 ${title}</h2>
             <button class="modal-close" data-close>&times;</button>
           </div>
-          ${editing ? `<div class="po-muted" style="margin-bottom:8px;">状態: ${statusBadge(o.status)}　作成: ${esc(o.createdBy || '-')}　最終更新: ${esc(o.updatedBy || '-')}</div>` : ''}
+          ${editing ? `<div class="po-muted" style="margin-bottom:8px;">${o.poNo ? `部品発注番号: <b>${esc(o.poNo)}</b>　` : ''}状態: ${orderBadge(o)}　作成: ${esc(o.createdBy || '-')}　最終更新: ${esc(o.updatedBy || '-')}</div>` : '<div class="po-muted" style="margin-bottom:8px;">部品発注番号は、保存したときに付きます。</div>'}
+          ${editing && (editing.lines || []).some(l => (l.receipts || []).length || l.closed) ? `<div class="po-note">到着・打ち切りの記録: ${(editing.lines || []).filter(l => (l.receipts || []).length || l.closed).map(l => `${esc(l.itemName || '')}${lineProgress(editing, l) || ` <span class="po-muted">（到着 ${num(PurchaseManager.receivedOf(editing, l)).toLocaleString('ja-JP')}）</span>`}${l.closed ? ` <span class="po-muted">${esc(l.closed.date)} ${esc(l.closed.by)}「${esc(l.closed.reason)}」</span>` : ''}`).join('、')}</div>` : ''}
           ${o.copiedFrom ? '<div class="po-note">前回の注文から、購入先・品目・数量・単価・添付をコピーしました。今回の内容に合わせて直してください。</div>' : ''}
           <datalist id="po-vendors">${PurchaseManager.vendorNames(suppliers, orders).map(n => `<option value="${esc(n)}">`).join('')}</datalist>
           <datalist id="po-items">${items.map(i => `<option value="${esc(i.name)}">${esc(i.kind)}</option>`).join('')}</datalist>
@@ -592,6 +758,8 @@
         const sup = suppliers.find(s => s.supplierName === data.vendorName);
         data.vendorCode = sup ? sup.supplierCode : '';
         data.id = data.id || PurchaseManager.newId('PO');
+        // 発注書を開く窓は、クリックの直後に開いておく（保存を待つとブロックされることがある）
+        const printWin = opts.after?.type === 'print' ? window.open('', '_blank') : null;
         const btns = overlay.querySelectorAll('#po-save,#po-save-arrive');
         btns.forEach(b => { b.disabled = true; });
         try {
@@ -601,15 +769,18 @@
             data.attachments = [...(data.attachments || []), ...up];
           }
           delete data.copiedFrom;
-          await this._pm().saveOrder(data, items, this._userName());
+          const saved = await this._pm().saveOrder(data, items, this._userName());
           overlay.remove();
-          this.showAlert(editing ? '発注を更新しました' : '発注を記録しました');
+          this.showAlert((editing ? '発注を更新しました' : '発注を記録しました') + (saved.poNo ? `（部品発注番号 ${esc(saved.poNo)}）` : ''));
+          if (opts.after?.type === 'print') await this.printPurchaseOrder(saved.id, printWin);
+          if (opts.after?.type === 'mail') this._openMailOrder(opts.after.item, opts.after.supplier, opts.after.qty, saved.orderDate || PurchaseManager.today(), saved.poNo);
           if (thenArrive) { await this.openArriveModal(data.id); return; }
           // 新しく記録した注文は「発注残」に出るので、そのタブを開く
           if (!editing) this._orderSubTab = 'pending';
           await this.loadOrder();
         } catch (err) {
           console.error(err);
+          printWin?.close();
           btns.forEach(b => { b.disabled = false; });
           recalc();
           this.showAlert('保存に失敗しました: ' + esc(err.message), 'error');
@@ -628,13 +799,13 @@
     },
 
     /** 発注推奨の行から、新しい発注の下書きを開く（前回その部品で頼んだ内容があれば引き継ぐ） */
-    async openPurchaseOrderFromRecommendation(item, orderQty) {
+    async openPurchaseOrderFromRecommendation(item, orderQty, opts = {}) {
       const orders = await this._pm().getOrders();
       const last = PurchaseManager.lastLineForPart(orders, item.partCode);
       if (last) {
         const draft = PurchaseManager.draftFrom(last.order, [last.line.lineId]);
         if (orderQty) draft.lines[0].qty = orderQty;
-        this.openPurchaseOrderModal(draft);
+        this.openPurchaseOrderModal(draft, null, opts);
         return;
       }
       const mat = typeof getMaterialLabel === 'function' ? getMaterialLabel(item) : '';
@@ -650,7 +821,7 @@
           qty: orderQty, unit: item.materialUnit || '個', partCode: item.partCode,
           yield: item.materialYield > 0 ? item.materialYield : 1
         }]
-      });
+      }, null, opts);
     },
 
     /** 画面に重ねる窓を作る（閉じるボタン・外側クリックで閉じる） */
