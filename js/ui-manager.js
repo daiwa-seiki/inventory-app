@@ -754,6 +754,8 @@ class UIManager {
       if (o.status === '取消') continue;
       for (const l of o.lines || []) {
         if (l.partCode !== partCode) continue;
+        // MJSの仕入明細で、発注に結び付いたものは発注の行に含まれるので出さない
+        if (PurchaseManager.isMatchedPurchaseLine(o, l)) continue;
         const yieldN = PurchaseManager.num(l.yield) || 1;
         const qty = PurchaseManager.num(l.qty);
         // 日数は発注日から最初に届いた日まで（分納でも、届き始めるまでの日数）
@@ -761,7 +763,7 @@ class UIManager {
         const days = arrived && o.orderDate
           ? Math.round((new Date(arrived) - new Date(o.orderDate)) / 86400000) : null;
         const remaining = PurchaseManager.remainingOf(o, l);
-        lines.push({ o, l, qty, yieldN, pieces: qty * yieldN, remainingPieces: remaining * yieldN, days, price: PurchaseManager.unitPriceJPY(o, l) });
+        lines.push({ o, l, qty, yieldN, pieces: qty * yieldN, remainingPieces: remaining * yieldN, days, estimated: !!o.leadEstimated, price: PurchaseManager.unitPriceJPY(o, l) });
       }
     }
     lines.sort((a, b) => String(b.o.orderDate || b.o.arrivedDate || '').localeCompare(String(a.o.orderDate || a.o.arrivedDate || '')) || (b.o.createdAt || 0) - (a.o.createdAt || 0));
@@ -806,7 +808,7 @@ class UIManager {
           <div class="pd-cell"><div class="pd-label">発注残</div><div class="pd-value">${fmt(onOrder)}</div>
             <div class="pd-note">発注済み・未入荷</div></div>
           <div class="pd-cell"><div class="pd-label">判定</div><div class="pd-value">${this._judgeHtml(judge)}</div>
-            <div class="pd-note">${avgLead !== null ? `届くまで平均 ${avgLead}日` : '&nbsp;'}</div></div>
+            <div class="pd-note">${avgLead !== null ? `届くまで平均 ${avgLead}日${lines.some(x => x.days !== null && x.estimated) ? '（推定を含む）' : ''}` : '&nbsp;'}</div></div>
         </div>
 
         <h3 class="pd-title">今後必要な数の内訳</h3>
@@ -841,7 +843,7 @@ class UIManager {
               <tr>
                 <td>${esc(x.o.orderDate || '-')}${x.o.poNo ? `<div class="inv-sub">${esc(x.o.poNo)}</div>` : ''}</td>
                 <td>${esc(x.o.firstArrivedDate || x.o.arrivedDate || '-')}</td>
-                <td class="num">${x.days !== null ? `${x.days}日` : '-'}</td>
+                <td class="num">${x.days !== null ? `${x.days}日${x.estimated ? '<div class="inv-sub">推定</div>' : ''}` : '-'}</td>
                 <td class="num">${fmt(x.qty)}${esc(x.l.unit || '')}${x.yieldN !== 1 ? `<div class="inv-sub">部品 ${fmt(x.pieces)}個</div>` : ''}</td>
                 <td class="num">${x.price != null ? '¥' + fmt(Math.round(x.price * 100) / 100) : '-'}</td>
                 <td>${esc(x.o.vendorName || '-')}</td>

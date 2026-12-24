@@ -29,7 +29,8 @@
   const orderBadge = (o) => {
     const p = PurchaseManager.progressOf(o);
     return statusBadge(p.partial ? '一部到着' : o.status) +
-      (p.closed ? ' <span class="po-badge po-badge-closed" title="届かない残りを打ち切った明細があります">打ち切り</span>' : '');
+      (p.closed ? ' <span class="po-badge po-badge-closed" title="届かない残りを打ち切った明細があります">打ち切り</span>' : '') +
+      (o.source === 'MJS' ? ` <span class="po-badge po-badge-closed" title="${o.mjsKind === 'order' ? 'MJSの発注明細から取り込んだ過去の発注（在庫・発注残には入れません）' : 'MJSの仕入明細から取り込んだ記録'}">MJS${o.mjsKind === 'order' ? '発注' : '仕入'}</span>` : '');
   };
   const poNoHtml = (o) => o.poNo ? `<div class="po-pono" title="部品発注番号">${esc(o.poNo)}</div>` : '';
   // 明細ごとの「届いた／注文」と打ち切り
@@ -82,7 +83,7 @@
     async loadPurchasePending() {
       const container = document.getElementById('order-subtab-content');
       const orders = (await this._pm().getOrders())
-        .filter(o => (o.status || PURCHASE_STATUS.ORDERED) === PURCHASE_STATUS.ORDERED)
+        .filter(o => (o.status || PURCHASE_STATUS.ORDERED) === PURCHASE_STATUS.ORDERED && !o.historyOnly)
         .sort((a, b) => String(a.orderDate).localeCompare(String(b.orderDate)));
       const today = PurchaseManager.today();
       container.innerHTML = `
@@ -126,7 +127,10 @@
       this._poHistoryKeyword = keyword;
       const container = document.getElementById('order-subtab-content');
       // 全角/半角・大文字/小文字・カタカナ/ひらがな・記号の違いを無視
-      const orders = (await this._pm().getOrders())
+      const all = await this._pm().getOrders();
+      // MJSの仕入明細のうち、発注に結び付いたものは発注の中に表示する（一覧には出さない）
+      const hiddenMatched = all.filter(o => o.mjsMatched).length;
+      const orders = all.filter(o => !o.mjsMatched)
         .filter(o => !keyword || FuzzyMatch.has([o.poNo, o.vendorName, o.vendorOrderNo, o.memo, o.orderedBy,
           ...(o.lines || []).flatMap(l => [l.itemName, l.description, l.partCode])].join(' '), keyword))
         .sort((a, b) => String(b.orderDate || b.arrivedDate || '').localeCompare(String(a.orderDate || a.arrivedDate || '')) || (b.createdAt || 0) - (a.createdAt || 0));
@@ -135,9 +139,10 @@
           <input type="search" id="po-history-search" class="form-input" style="max-width:320px;"
             placeholder="購入先・品目・部品番号・発注番号で検索" value="${esc(keyword)}" />
           <button class="btn btn-primary" onclick="uiManager.openPurchaseOrderModal()">＋ 新しい発注を記録</button>
-          <input type="file" id="po-mjs-input" accept=".csv" style="display:none;" />
-          <button class="btn btn-secondary" onclick="document.getElementById('po-mjs-input').click()" title="MJSの仕入明細（CSV）から、過去の発注（到着済み）を取り込みます。在庫は増やしません">📥 MJS仕入明細の取込</button>
+          <input type="file" id="po-mjs-input" accept=".csv" multiple style="display:none;" />
+          <button class="btn btn-secondary" onclick="document.getElementById('po-mjs-input').click()" title="MJSの発注明細・仕入明細（CSV）を取り込みます。2つ同時に選べます。在庫・発注残は増減しません">📥 MJSの取込（発注明細・仕入明細）</button>
         </div>
+        ${hiddenMatched ? `<div class="po-muted" style="margin-bottom:6px;">MJSの仕入明細 ${hiddenMatched}件は、結び付いた発注の中に「到着」として表示しています。日数に「推定」とあるものは、MJSの仕入の日付から推定した値です。</div>` : ''}
         <div class="table-container">
           <table class="data-table po-table">
             <thead><tr>
@@ -156,7 +161,7 @@
                   <td>${esc(o.vendorName || '-')}${o.vendorOrderNo ? `<div class="po-muted">No. ${esc(o.vendorOrderNo)}</div>` : ''}</td>
                   <td>${linesSummary(o)}${lineUrls(o) ? `<div>${lineUrls(o)}</div>` : ''}</td>
                   <td>${jpy != null ? yen(jpy) : '-'}${o.currency && o.currency !== 'JPY' && total > 0 ? `<div class="po-muted">${money(total, o.currency)}</div>` : ''}</td>
-                  <td>${d != null ? `${d}日` : '-'}</td>
+                  <td>${d != null ? `${d}日${o.leadEstimated ? '<div class="po-muted">推定</div>' : ''}` : '-'}</td>
                   <td>${attachLinks(o.attachments) || '-'}</td>
                   <td class="po-ops">
                     <button class="btn btn-sm btn-accent" onclick="uiManager.reorderFrom('${esc(o.id)}')">この内容で発注</button>
@@ -169,9 +174,9 @@
           </table>
         </div>`;
       document.getElementById('po-mjs-input')?.addEventListener('change', async (e) => {
-        const f = e.target.files?.[0];
+        const fs = [...(e.target.files || [])];
         e.target.value = '';
-        if (f) await this.importMjsPurchaseFile(f);
+        if (fs.length) await this.importMjsFiles(fs);
       });
       const box = document.getElementById('po-history-search');
       let t;
@@ -189,21 +194,39 @@
     // ─────────────────────────────────────────────
     // 購入品（買う物ごとに、過去の発注をまとめて見る）
     // ─────────────────────────────────────────────
-    /** MJSの仕入明細（CSV）を取り込む */
-    async importMjsPurchaseFile(file) {
+    /** MJSの発注明細・仕入明細（CSV）を取り込み、発注と仕入を結び付ける（ファイルの種類は見出しで見分ける） */
+    async importMjsFiles(files) {
       try {
-        const text = ExcelManager.decodeCsvText(await file.arrayBuffer());
-        const r = await this._pm().importMjsPurchases(text, this._userName());
-        this.showAlert(`MJSの仕入明細を取り込みました: 伝票 ${r.orders}件（明細 ${r.lines}行、うち部品マスタの部品 ${r.linkedParts}行）` +
-          (r.duplicates ? `<br>取込済みのため除外: ${r.duplicates}行` : '') +
-          (r.skippedLines ? `<br>取り込まなかった行（差額・数量0・仕入以外など）: ${r.skippedLines}行` : '') +
-          '<br>※ 過去の到着として記録したので、在庫は増やしていません');
+        const loaded = [];
+        for (const f of files) {
+          const text = ExcelManager.decodeCsvText(await f.arrayBuffer());
+          loaded.push({ name: f.name, text, kind: PurchaseManager.mjsCsvKind(text) });
+        }
+        const bad = loaded.filter(x => !x.kind);
+        if (bad.length) throw new Error(`MJSの発注明細・仕入明細ではないファイルがあります: ${bad.map(x => x.name).join('、')}`);
+        const msgs = [];
+        // 発注を先に取り込んでから仕入を取り込む
+        for (const x of loaded.filter(x => x.kind === 'order')) {
+          const r = await this._pm().importMjsOrders(x.text, this._userName());
+          msgs.push(`発注明細: 新しい伝票 ${r.orders}件・更新 ${r.updated}件（明細 ${r.lines}行、うち部品マスタの部品 ${r.linkedParts}行）` +
+            (r.skippedLines ? `、取り込まなかった行（送料・数量0など）${r.skippedLines}行` : ''));
+        }
+        for (const x of loaded.filter(x => x.kind === 'purchase')) {
+          const r = await this._pm().importMjsPurchases(x.text, this._userName());
+          msgs.push(`仕入明細: 伝票 ${r.orders}件（明細 ${r.lines}行）` +
+            (r.duplicates ? `、取込済みのため除外 ${r.duplicates}行` : '') +
+            (r.skippedLines ? `、取り込まなかった行（差額・送料・数量0など）${r.skippedLines}行` : ''));
+        }
+        const m = await this._pm().matchMjs();
+        msgs.push(`発注と仕入の結び付け: 仕入明細 ${m.purchaseLines}行のうち ${m.matchedLines}行を発注に結び付け、到着日の分かる発注 ${m.ordersWithArrival}件`);
+        this.showAlert(msgs.map(esc).join('<br>') + '<br>※ 過去の記録なので、在庫・発注残は増減していません');
         await this.loadPurchaseHistory();
       } catch (e) {
-        console.error('MJS仕入明細の取込に失敗:', e);
+        console.error('MJSの取込に失敗:', e);
         this.showAlert('取込に失敗しました: ' + esc(e.message), 'error');
       }
     },
+
 
     async loadPurchaseItems(keyword = this._poItemKeyword || '') {
       this._poItemKeyword = keyword;
@@ -276,7 +299,7 @@
               <tbody>
                 ${rows.map(r => {
                   const o = r.order, l = r.line;
-                  const d = days(o.orderDate, o.arrivedDate);
+                  const d = days(o.orderDate, o.firstArrivedDate || o.arrivedDate);
                   const best = minJpy != null && r.unitPriceJPY === minJpy && o.status !== PURCHASE_STATUS.CANCELED;
                   return `
                   <tr>
@@ -288,7 +311,7 @@
                     <td>${money(l.unitPrice, o.currency)}</td>
                     <td>${r.unitPriceJPY != null ? `${best ? '★ ' : ''}${yen(r.unitPriceJPY)}` : '-'}</td>
                     <td>${esc(l.partCode || '-')}${num(l.yield) > 1 ? `<div class="po-muted">1${esc(l.unit || '')}で${num(l.yield)}個</div>` : ''}</td>
-                    <td>${d != null ? `${d}日` : '-'}</td>
+                    <td>${d != null ? `${d}日${o.leadEstimated ? '<div class="po-muted">推定</div>' : ''}` : '-'}</td>
                     <td>${attachLinks(o.attachments) || '-'}</td>
                     <td><button class="btn btn-sm btn-accent" data-reorder="${esc(o.id)}" data-line="${esc(l.lineId)}">この内容で発注</button></td>
                   </tr>`; }).join('')}
@@ -601,7 +624,7 @@ ${o.memo ? `<p>備考: ${esc(o.memo).replace(/\n/g, '<br>')}</p>` : ''}
             <div>${editing && editing.status !== PURCHASE_STATUS.CANCELED ? `<button class="btn btn-danger" id="po-delete">この注文を削除</button>` : ''}</div>
             <div style="display:flex;gap:8px;">
               <button class="btn btn-secondary" data-close>やめる</button>
-              ${editing && (editing.status || PURCHASE_STATUS.ORDERED) === PURCHASE_STATUS.ORDERED ? `<button class="btn btn-secondary" id="po-save-arrive">保存して到着へ</button>` : ''}
+              ${editing && !editing.historyOnly && (editing.status || PURCHASE_STATUS.ORDERED) === PURCHASE_STATUS.ORDERED ? `<button class="btn btn-secondary" id="po-save-arrive">保存して到着へ</button>` : ''}
               <button class="btn btn-primary" id="po-save">保存</button>
             </div>
           </div>

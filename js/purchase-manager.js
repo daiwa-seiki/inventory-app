@@ -12,6 +12,8 @@
  *  - 分納：1つの明細に到着を何回でも記録できる（receipts）。残りは発注残に残る
  *    届かない残りは「打ち切り」で完納にできる（closed。在庫は増やさない）
  *    明細がすべて「届いた」か「打ち切った」になったら、注文は「到着済」
+ *  - MJS から取り込んだ発注（historyOnly）は過去の記録として見るだけ。在庫・発注残には入れない
+ *    仕入明細とは番号でつながらないので、仕入先・商品コード・日付から到着を推定して結び付ける（matchMjs）
  *  - 部品発注番号（poNo）：アプリで記録した発注ごとに P2612-001 の形で付ける（月ごとの通し番号）
  *    取引先の注文番号と混同しないよう「部品発注番号」と呼ぶ
  *
@@ -99,12 +101,18 @@ class PurchaseManager {
      * 購入品ごとの発注履歴（新しい順）
      * @returns {Promise<Array<{order, line, unitPriceJPY}>>}
      */
+    /** MJSの仕入明細の行で、発注に結び付いたもの（発注の行と同じ物なので、一覧では二重に数えない） */
+    static isMatchedPurchaseLine(order, line) {
+        return order.source === 'MJS' && order.mjsKind !== 'order' &&
+            PurchaseManager.num(line.matched) > 0 && PurchaseManager.num(line.matched) >= PurchaseManager.num(line.qty);
+    }
+
     async historyOf(itemId) {
         const orders = await this.getOrders();
         const rows = [];
         for (const o of orders) {
             for (const l of o.lines || []) {
-                if (l.itemId === itemId) rows.push({ order: o, line: l, unitPriceJPY: PurchaseManager.unitPriceJPY(o, l) });
+                if (l.itemId === itemId && !PurchaseManager.isMatchedPurchaseLine(o, l)) rows.push({ order: o, line: l, unitPriceJPY: PurchaseManager.unitPriceJPY(o, l) });
             }
         }
         rows.sort((a, b) => String(b.order.orderDate).localeCompare(String(a.order.orderDate)) ||
@@ -119,7 +127,7 @@ class PurchaseManager {
             if (o.status === PURCHASE_STATUS.CANCELED) continue;
             for (const l of o.lines || []) {
                 const s = byItem.get(l.itemId);
-                if (!s) continue;
+                if (!s || PurchaseManager.isMatchedPurchaseLine(o, l)) continue;
                 s.count++;
                 if (!s.last || String(o.orderDate) > String(s.last.order.orderDate)) s.last = { order: o, line: l };
                 const jpy = PurchaseManager.unitPriceJPY(o, l);
@@ -158,6 +166,8 @@ class PurchaseManager {
 
     /** 明細の届いた数（以前の到着済みの注文は、記録された数か注文数） */
     static receivedOf(order, line) {
+        // MJS から取り込んだ発注は、MJS の納入数がいちばん確か
+        if (order.historyOnly && line.mjsReceived !== undefined) return PurchaseManager.num(line.mjsReceived);
         if (Array.isArray(line.receipts) && line.receipts.length) {
             return line.receipts.reduce((a, r) => a + PurchaseManager.num(r.qty), 0);
         }
@@ -169,6 +179,7 @@ class PurchaseManager {
 
     /** 明細の残り（まだ届いていない数。打ち切り・到着済・取消は0） */
     static remainingOf(order, line) {
+        if (order.historyOnly) return 0;   // 過去の記録（MJS）は発注残に入れない
         if (order.status === PURCHASE_STATUS.CANCELED || order.status === PURCHASE_STATUS.ARRIVED) return 0;
         if (line.closed) return 0;
         return Math.max(0, PurchaseManager.num(line.qty) - PurchaseManager.receivedOf(order, line));
@@ -365,6 +376,7 @@ class PurchaseManager {
         if ((order.status || PURCHASE_STATUS.ORDERED) !== PURCHASE_STATUS.ORDERED) {
             throw new Error(`この注文は「${order.status}」です`);
         }
+        if (order.historyOnly) throw new Error('MJSから取り込んだ過去の発注には、到着を記録できません');
         const [parts, inventory, counts] = await Promise.all([
             this.db.getAll('parts'), this.db.getAll('inventory'), this.db.getAll('partCounts')
         ]);
@@ -440,6 +452,7 @@ class PurchaseManager {
         const order = await this.db.get('purchaseOrders', orderId);
         if (!order) throw new Error('注文が見つかりません');
         if ((order.status || PURCHASE_STATUS.ORDERED) !== PURCHASE_STATUS.ORDERED) throw new Error(`この注文は「${order.status}」です`);
+        if (order.historyOnly) throw new Error('MJSから取り込んだ過去の発注は、打ち切りにできません');
         reason = String(reason || '').trim();
         if (!reason) throw new Error('打ち切る理由を入れてください');
         const now = Date.now();
@@ -542,7 +555,7 @@ class PurchaseManager {
             const memo = v(r, C.memo);
             const noCode = /^WOMC/i.test(code) || /原材料コードなし/.test(v(r, C.name));
             if ((C.trade >= 0 && v(r, C.trade) && v(r, C.trade) !== '仕入') || v(r, C.red) || !(qty > 0) ||
-                (noCode && (!memo || memo === '差額'))) { stat.skippedLines++; continue; }
+                (noCode && (!memo || memo === '差額')) || PurchaseManager.isNonPartName(noCode ? memo : v(r, C.name))) { stat.skippedLines++; continue; }
 
             const name = noCode ? memo : v(r, C.name);
             const amount = PurchaseManager.num(v(r, C.amount));
@@ -562,7 +575,7 @@ class PurchaseManager {
             if (!byOrder.has(id)) {
                 const date = toDate(v(r, C.date));
                 byOrder.set(id, {
-                    id, source: 'MJS', vendorName: v(r, C.vendorName), vendorCode: v(r, C.vendorCode),
+                    id, source: 'MJS', mjsKind: 'purchase', vendorName: v(r, C.vendorName), vendorCode: v(r, C.vendorCode),
                     vendorOrderNo: v(r, C.slip), orderDate: '', arrivedDate: date, orderedBy: '',
                     method: '', currency: 'JPY', fxRate: 1, memo: 'MJSの仕入明細から取込', lines: [], attachments: [],
                     status: PURCHASE_STATUS.ARRIVED, createdAt: now, createdBy: userName, updatedAt: now, updatedBy: userName
@@ -583,6 +596,201 @@ class PurchaseManager {
             ...[...byOrder.values()].map(o => ({ op: 'put', store: 'purchaseOrders', data: o }))
         ];
         stat.orders = byOrder.size;
+        if (ops.length) await this.db.batch(ops);
+        return stat;
+    }
+
+    /** 送料・手数料・値引きなど、物ではない行（取り込まない） */
+    static isNonPartName(name) {
+        return /送料|運賃|荷造|梱包料|手数料|値引|差額|振込/.test(String(name || ''));
+    }
+
+    /** MJS の CSV の種類（見出しで見分ける）: 'order' 発注明細 / 'purchase' 仕入明細 / '' */
+    static mjsCsvKind(csvText) {
+        const head = (PurchaseManager._parseCsv(String(csvText).split(/\r?\n/)[0] || '')[0] || []).map(h => String(h).trim());
+        if (head.includes('発注日') && head.includes('発注残数')) return 'order';
+        if (head.includes('発行日') && head.includes('仕入単価')) return 'purchase';
+        return '';
+    }
+
+    /**
+     * MJS の発注明細（CSV）を、過去の発注として取り込む
+     *  - 伝票Noごとに1件の注文。同じ伝票をもう一度取り込むと、MJS の納入数・発注残数などを新しくする
+     *  - 在庫も発注残も増減しない（historyOnly）。MJS で発注残があるものは「発注済」、無いものは「到着済」
+     *  - 送料・手数料など物ではない行、数量0以下、発注以外の行は取り込まない
+     *  - 部品発注番号は付けない（MJS の伝票Noを「相手の注文番号」の欄に入れる）
+     */
+    async importMjsOrders(csvText, userName = '') {
+        const rows = PurchaseManager._parseCsv(csvText);
+        if (rows.length < 2) throw new Error('CSVにデータがありません');
+        const head = rows[0].map(h => String(h).trim());
+        const detail = head.indexOf('【明細】');
+        const col = (name, after = false) => {
+            if (after && detail >= 0) return head.findIndex((h, i) => i > detail && h === name);
+            return head.indexOf(name);
+        };
+        const C = {
+            date: col('発注日'), slip: col('伝票No') >= 0 ? col('伝票No') : col('伝票NO'), vendorCode: col('仕入先ｺｰﾄﾞ'), vendorName: col('仕入先名'),
+            due: col('納期'), red: col('赤伝'), slipMemo: col('伝票備考'),
+            lineNo: col('行NO', true), trade: col('取引区分名', true), code: col('商品ｺｰﾄﾞ', true), name: col('商品名', true),
+            memo: col('商品摘要', true), lineMemo: col('明細備考', true), lineDue: col('納期', true), qty: col('数量', true),
+            unit: col('単位名', true), price: col('発注単価', true), amount: col('発注金額', true), tax: col('消費税等', true),
+            received: col('納入数', true), remaining: col('発注残数', true), taxKind: col('課税区分', true)
+        };
+        const missing = ['date', 'slip', 'vendorName', 'code', 'name', 'qty', 'received', 'remaining'].filter(k => C[k] < 0);
+        if (missing.length) throw new Error('MJSの発注明細の形式ではありません（必要な列が見つかりません）');
+
+        const [parts, items, orders] = await Promise.all([this.db.getAll('parts'), this.getItems(), this.getOrders()]);
+        const partByCode = new Map(parts.map(p => [p.partCode, p]));
+        const existing = new Map(orders.map(o => [o.id, o]));
+        const itemByName = new Map(items.map(i => [PurchaseManager.nameKey(i.name), i]));
+        const v = (r, i) => (i >= 0 ? String(r[i] ?? '').trim() : '');
+        const toDate = (d) => {
+            const m = String(d).match(/(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})/);
+            return m ? `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` : '';
+        };
+        const now = Date.now();
+        const byOrder = new Map();
+        const stat = { orders: 0, updated: 0, lines: 0, skippedLines: 0, linkedParts: 0 };
+        const newItems = [];
+
+        for (const r of rows.slice(1)) {
+            if (!r.length || !v(r, C.slip)) continue;
+            const id = `MJSO_${v(r, C.vendorCode) || 'X'}_${v(r, C.slip)}`;
+            const qty = PurchaseManager.num(v(r, C.qty));
+            const code = v(r, C.code);
+            const noCode = /^WOMC/i.test(code);
+            const name = v(r, C.name) || v(r, C.memo);
+            if ((C.trade >= 0 && v(r, C.trade) && v(r, C.trade) !== '発注') || v(r, C.red) || !(qty > 0) ||
+                !name || PurchaseManager.isNonPartName(name) || PurchaseManager.isNonPartName(v(r, C.memo))) { stat.skippedLines++; continue; }
+
+            const amount = PurchaseManager.num(v(r, C.amount));
+            const tax = PurchaseManager.num(v(r, C.tax));
+            const unitPrice = v(r, C.taxKind) === '内税' && amount > 0
+                ? Math.round(((amount - tax) / qty) * 100) / 100
+                : PurchaseManager.num(v(r, C.price));
+            const part = !noCode ? partByCode.get(code) : null;
+            if (part) stat.linkedParts++;
+
+            let item = itemByName.get(PurchaseManager.nameKey(name));
+            if (!item) {
+                item = { id: PurchaseManager.newId('PI'), kind: part ? '市販品' : '材料', name, unit: v(r, C.unit) || '', note: '', createdAt: now, createdBy: userName };
+                itemByName.set(PurchaseManager.nameKey(name), item);
+                newItems.push(item);
+            }
+            if (!byOrder.has(id)) {
+                const prev = existing.get(id);
+                byOrder.set(id, {
+                    id, source: 'MJS', mjsKind: 'order', historyOnly: true,
+                    vendorName: v(r, C.vendorName), vendorCode: v(r, C.vendorCode), vendorOrderNo: v(r, C.slip),
+                    orderDate: toDate(v(r, C.date)), expectedDate: toDate(v(r, C.due)), orderedBy: '',
+                    method: '', currency: 'JPY', fxRate: 1,
+                    memo: prev?.memo ?? ['MJSの発注明細から取込', v(r, C.slipMemo)].filter(Boolean).join('　'),
+                    attachments: prev?.attachments || [], lines: [],
+                    createdAt: prev?.createdAt || now, createdBy: prev?.createdBy || userName, updatedAt: now, updatedBy: userName
+                });
+                if (prev) stat.updated++;
+            }
+            const o = byOrder.get(id);
+            const lineId = `${id}_${v(r, C.lineNo) || o.lines.length + 1}`;
+            const prevLine = (existing.get(id)?.lines || []).find(l => l.lineId === lineId);
+            o.lines.push({
+                lineId, itemId: item.id, itemName: name, itemKind: item.kind,
+                description: [noCode ? '' : v(r, C.memo), v(r, C.lineMemo)].filter(Boolean).join(' '),
+                url: '', qty, unit: v(r, C.unit) || '', unitPrice,
+                partCode: part ? code : '', mjsCode: noCode ? '' : code, yield: 1, drawingRev: '',
+                expectedDate: toDate(v(r, C.lineDue)),
+                mjsReceived: PurchaseManager.num(v(r, C.received)), mjsRemaining: PurchaseManager.num(v(r, C.remaining)),
+                ...(prevLine?.receipts ? { receipts: prevLine.receipts } : {}),
+                stockAdded: true
+            });
+            stat.lines++;
+        }
+        for (const o of byOrder.values()) {
+            o.status = o.lines.every(l => !(l.mjsRemaining > 0)) ? PURCHASE_STATUS.ARRIVED : PURCHASE_STATUS.ORDERED;
+            const prev = existing.get(o.id);
+            if (prev?.firstArrivedDate) o.firstArrivedDate = prev.firstArrivedDate;
+            if (prev?.arrivedDate && o.status === PURCHASE_STATUS.ARRIVED) o.arrivedDate = prev.arrivedDate;
+        }
+        const ops = [
+            ...newItems.map(i => ({ op: 'put', store: 'purchaseItems', data: i })),
+            ...[...byOrder.values()].map(o => ({ op: 'put', store: 'purchaseOrders', data: o }))
+        ];
+        stat.orders = byOrder.size - stat.updated;
+        if (ops.length) await this.db.batch(ops);
+        return stat;
+    }
+
+    /**
+     * MJS の発注と仕入を結び付け、発注から到着までの日数を推定する（何度やり直しても同じ結果）
+     *  - 同じ仕入先コード・同じ商品コードで、発注日 ≦ 仕入の日付 のものを、発注日（同じなら納期）の早い順に割り当てる
+     *  - 1つの発注に割り当てるのは、MJS の納入数まで（まだ納入の無い発注には割り当てない）
+     *  - 仕入の日付は MJS の伝票の日付。締日にまとめて入力した仕入は、実際より遅い日付になる
+     *  - 結び付いた仕入明細は、発注履歴では発注の中に表示する（仕入の記録そのものは残す）
+     * @returns {Promise<{purchaseLines: number, matchedLines: number, ordersWithArrival: number}>}
+     */
+    async matchMjs() {
+        const orders = await this.getOrders();
+        const isOrder = (o) => o.source === 'MJS' && o.mjsKind === 'order';
+        const isPurchase = (o) => o.source === 'MJS' && o.mjsKind !== 'order';
+        // 作り直し用に、結び付けの結果を消した写しを作る
+        const work = new Map();
+        for (const o of orders) {
+            if (isOrder(o)) work.set(o.id, { ...o, lines: (o.lines || []).map(l => ({ ...l, receipts: [] })) });
+            if (isPurchase(o)) work.set(o.id, { ...o, lines: (o.lines || []).map(l => ({ ...l, matched: 0, matchedTo: [] })) });
+        }
+        const key = (o, l) => `${o.vendorCode || ''}|${l.mjsCode || ''}`;
+        const groups = new Map();
+        for (const o of work.values()) {
+            for (const l of o.lines) {
+                if (!o.vendorCode || !l.mjsCode) continue;
+                const k = key(o, l);
+                if (!groups.has(k)) groups.set(k, { ords: [], purs: [] });
+                if (isOrder(o)) groups.get(k).ords.push({ o, l, cap: PurchaseManager.num(l.mjsReceived) });
+                else if (o.arrivedDate) groups.get(k).purs.push({ o, l, date: o.arrivedDate });
+            }
+        }
+        const stat = { purchaseLines: 0, matchedLines: 0, ordersWithArrival: 0 };
+        for (const g of groups.values()) {
+            g.ords.sort((a, b) => String(a.o.orderDate).localeCompare(String(b.o.orderDate)) ||
+                String(a.l.expectedDate || a.o.expectedDate || '').localeCompare(String(b.l.expectedDate || b.o.expectedDate || '')) ||
+                String(a.l.lineId).localeCompare(String(b.l.lineId)));
+            g.purs.sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.l.lineId).localeCompare(String(b.l.lineId)));
+            for (const p of g.purs) {
+                stat.purchaseLines++;
+                let left = PurchaseManager.num(p.l.qty);
+                const cands = g.ords.filter(x => x.o.orderDate && x.o.orderDate <= p.date && x.cap > 0);
+                for (const x of cands) {
+                    if (!(left > 0)) break;
+                    const take = Math.min(left, x.cap);
+                    x.cap -= take;
+                    left -= take;
+                    // 候補が1つで、数もぴったりのときだけ「推定」ではない
+                    const estimated = cands.length > 1 || take !== PurchaseManager.num(p.l.qty) || take !== PurchaseManager.num(x.l.qty);
+                    x.l.receipts.push({ id: `M_${p.l.lineId}`, date: p.date, qty: take, by: 'MJS', source: 'MJS', estimated, stockAdded: true,
+                        purchaseOrderId: p.o.id, purchaseLineId: p.l.lineId });
+                    p.l.matched += take;
+                    p.l.matchedTo.push({ orderId: x.o.id, lineId: x.l.lineId, qty: take });
+                }
+                if (p.l.matched > 0) stat.matchedLines++;
+            }
+        }
+        const ops = [];
+        for (const o of work.values()) {
+            if (isOrder(o)) {
+                const dates = o.lines.flatMap(l => l.receipts.map(r => r.date)).filter(Boolean).sort();
+                o.firstArrivedDate = dates[0] || '';
+                o.arrivedDate = o.status === PURCHASE_STATUS.ARRIVED ? (dates[dates.length - 1] || '') : '';
+                o.leadEstimated = o.lines.some(l => l.receipts.some(r => r.estimated));
+                o.lines = o.lines.map(l => { const x = { ...l }; if (!x.receipts.length) delete x.receipts; return x; });
+                if (dates.length) stat.ordersWithArrival++;
+            } else {
+                const matchable = o.lines.filter(l => l.mjsCode);
+                o.mjsMatched = matchable.length > 0 && matchable.length === o.lines.length && o.lines.every(l => l.matched >= PurchaseManager.num(l.qty));
+            }
+            const before = orders.find(x => x.id === o.id);
+            if (JSON.stringify(before) !== JSON.stringify(o)) ops.push({ op: 'put', store: 'purchaseOrders', data: o });
+        }
         if (ops.length) await this.db.batch(ops);
         return stat;
     }
