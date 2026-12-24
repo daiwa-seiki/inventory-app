@@ -669,7 +669,7 @@ class ExcelManager {
 
     /**
      * 「発注番号」の列を探す（出荷履歴CSV用）
-     *  - 「発注番号」列に 7489926-001 の形で入っている場合
+     *  - 「発注番号」列に 0000000-000 の形で入っている場合
      *  - 「発注番号」と「発注明細番号」が別の列の場合
      * の両方に対応。表記ゆれ（全角・空白・「発注No」など）も吸収する。
      * @returns {{orderIdx: number, detailIdx: number}}
@@ -1149,7 +1149,7 @@ class ExcelManager {
                 continue;
             }
 
-            // 発注番号（7489926-001 の形にそろえる）
+            // 発注番号（0000000-000 の形にそろえる）
             let orderNo = '';
             if (orderIdx >= 0) {
                 const raw = (values[orderIdx] || '').trim();

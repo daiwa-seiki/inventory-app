@@ -1643,3 +1643,8 @@ body {
 .rq-ops .btn {
     margin: 2px 0;
 }
+
+/* 分納・打ち切り・部品発注番号 */
+.po-pono { font-size: 0.78rem; color: var(--text-muted); font-family: ui-monospace, Consolas, monospace; margin-top: 2px; }
+.po-badge-closed { border-color: var(--text-muted) !important; color: var(--text-muted) !important; }
+.po-line-done td { color: var(--text-muted); }
